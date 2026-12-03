@@ -36,8 +36,8 @@ for bs in "${BS_LIST[@]}"; do
             exp_name=exp_hpo-lr${lr}-wd${wd}-bs${bs}
             
             # 构建log目录路径（与run_multiclass_supervised.py中的version格式一致）
-            # version = f"{dataset}-{model}-{lr}-{batch_size}-{sampling_rate}-{token_size}-{hop_length}"
-            log_dir="log/${dataset}-${classifier_type}-${lr}-${bs}-250-${token_size}-${hop_length}"
+            # version = f"{dataset}-{model}-{lr}-{batch_size}-{sampling_rate}-{token_size}-{hop_length}-{log_suffix}"
+            log_dir="log/${dataset}-${classifier_type}-${lr}-${bs}-250-${token_size}-${hop_length}-wd${wd}"
             test_file="${log_dir}/test_confusion_matrix_epoch_${epochs}.npy"
             
             # 检查实验是否已完成
@@ -67,7 +67,8 @@ for bs in "${BS_LIST[@]}"; do
             --weight_decay ${wd} \
             --epochs ${epochs} \
             --model ${classifier_type} \
-            --output_dir ${output_dir}
+            --output_dir ${output_dir} \
+            --log_suffix wd${wd}
             # (可選) 在每次訓練結束後添加一個延遲，以確保 GPU 釋放資源
             sleep 5
         done

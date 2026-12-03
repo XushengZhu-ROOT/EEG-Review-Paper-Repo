@@ -1801,6 +1801,8 @@ def supervised(args):
 
     # logger and callbacks
     version = f"{args.dataset}-{args.model}-{args.lr}-{args.batch_size}-{args.sampling_rate}-{args.token_size}-{args.hop_length}"
+    if args.log_suffix:
+        version += f"-{args.log_suffix}"  # opt-in, e.g. wd tag
     if is_motion_loso:
         # [新增] 20折共用同一组超参数，仅 test/val 受试者不同；不加区分会导致
         # 20 折全部落在同一个 ./log/{version} 目录，互相覆盖 checkpoint/日志。
@@ -1989,6 +1991,8 @@ if __name__ == "__main__":
                         help="task label used in saved filenames; defaults to dataset.lower()")
     parser.add_argument("--fold_results_dir", type=str, default=None,
                         help="where to save {task}_{model}_fold{i}.npz/json; defaults to the run's log_dir")
+    parser.add_argument("--log_suffix", type=str, default="",
+                        help="optional log dir suffix, e.g. wd0.001; empty keeps the old name")
     args = parser.parse_args()
     print(args)
 
