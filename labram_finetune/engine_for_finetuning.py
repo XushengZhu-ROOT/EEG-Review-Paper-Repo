@@ -309,7 +309,8 @@ def evaluate(data_loader, model, device, header='Test:', ch_names=None, metrics=
     # 如果收集到了epoch_id，进行视频级投票评估（仅对Seed数据集）
     if len(epoch_ids) > 0 and len(epoch_ids) == len(pred_classes):
         video_level_metrics = utils.compute_video_level_metrics(
-            pred_classes, true_classes, epoch_ids, is_binary
+            pred_classes, true_classes, epoch_ids, is_binary,
+            n_classes=None if is_binary else pred.shape[-1]
         )
         ret.update(video_level_metrics)
     

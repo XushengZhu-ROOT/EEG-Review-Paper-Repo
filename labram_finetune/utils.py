@@ -1531,7 +1531,55 @@ def extract_subject_id(epoch_id):
     return None
 
 
-def compute_video_level_metrics(pred_classes, true_classes, epoch_ids, is_binary):
+def paper_video_vote(video_items, n_classes=None):
+    """Paper rule: ties get 0.5."""
+    from collections import Counter
+    import numpy as np
+
+    items = [(int(y), [int(p) for p in preds]) for y, preds in video_items]
+    seen = [y for y, _ in items] + [p for _, preds in items for p in preds]
+    if seen and min(seen) < 0:
+        raise ValueError("negative class label")
+    n = max([int(n_classes or 0)] + [c + 1 for c in seen])
+    cm = np.zeros((n, n), dtype=float)
+    tied_sets, credits = [], []
+    for y, preds in items:
+        if not preds:
+            raise ValueError("video without chunks")
+        counts = Counter(preds)
+        top = max(counts.values())
+        tied = sorted(c for c, k in counts.items() if k == top)
+        if y not in tied:
+            credit = 0.0
+            for c in tied:
+                cm[y, c] += 1.0 / len(tied)
+        elif len(tied) == 1:
+            credit = 1.0
+            cm[y, y] += 1.0
+        else:
+            credit = 0.5
+            cm[y, y] += 0.5
+            for c in tied:
+                if c != y:
+                    cm[y, c] += 0.5 / (len(tied) - 1)
+        tied_sets.append(tied)
+        credits.append(credit)
+    truths = np.array([y for y, _ in items], dtype=int)
+    credit_arr = np.array(credits, dtype=float)
+    # recall over present classes
+    recalls = {c: float(credit_arr[truths == c].mean()) for c in sorted(set(truths.tolist()))}
+    return {
+        'tied': tied_sets,
+        'credit': credits,
+        'pred': [t[0] for t in tied_sets],
+        'accuracy': float(credit_arr.mean()) if credits else 0.0,
+        'recall': recalls,
+        'balanced_accuracy': float(np.mean(list(recalls.values()))) if recalls else 0.0,
+        'confusion_matrix': cm,
+    }
+
+
+def compute_video_level_metrics(pred_classes, true_classes, epoch_ids, is_binary, n_classes=None):
     """
     计算视频级和subject级的评估指标
     
@@ -1559,45 +1607,23 @@ def compute_video_level_metrics(pred_classes, true_classes, epoch_ids, is_binary
             })
     
     # 对每个视频进行投票
+    video_keys = [k for k, chunks in sorted(video_groups.items()) if len(chunks) > 0]
+    vote = paper_video_vote(
+        [(video_groups[k][0]['true'], [ch['pred'] for ch in video_groups[k]]) for k in video_keys],
+        n_classes=n_classes)
     video_results = []
-    for video_index, chunks in sorted(video_groups.items()):
-        if len(chunks) == 0:
-            continue
-        
-        # 统计每个类别的投票数
-        preds = [ch['pred'] for ch in chunks]
-        true_label = chunks[0]['true']  # 同一视频的true label应该相同
-        
-        vote_counts = Counter(preds)
-        max_votes = max(vote_counts.values())
-        
-        # 找出得票最多的类别
-        winners = [label for label, count in vote_counts.items() if count == max_votes]
-        
-        if len(winners) == 1:
-            # 唯一胜者
-            pred_label = winners[0]
-            is_correct = 1.0 if pred_label == true_label else 0.0
-        else:
-            # 平票情况：如果真实标签在平票候选中，算0.5
-            if true_label in winners:
-                is_correct = 0.5
-            else:
-                is_correct = 0.0
-        
+    for video_index, tied, credit in zip(video_keys, vote['tied'], vote['credit']):
+        chunks = video_groups[video_index]
         video_results.append({
             'video_index': video_index,
-            'pred_label': winners[0] if len(winners) == 1 else winners,
-            'true_label': true_label,
-            'is_correct': is_correct,
+            'pred_label': tied[0] if len(tied) == 1 else tied,
+            'true_label': chunks[0]['true'],
+            'is_correct': credit,
             'num_chunks': len(chunks)
         })
     
     # 计算视频级准确率
-    if len(video_results) > 0:
-        video_accuracy = sum(v['is_correct'] for v in video_results) / len(video_results)
-    else:
-        video_accuracy = 0.0
+    video_accuracy = vote['accuracy']
     
     # 按subject分组计算准确率
     subject_groups = defaultdict(list)
@@ -1627,6 +1653,8 @@ def compute_video_level_metrics(pred_classes, true_classes, epoch_ids, is_binary
     return {
         'video_level_accuracy': video_accuracy,
         'video_level_num_videos': len(video_results),
+        'video_level_balanced_accuracy': vote['balanced_accuracy'],
+        'video_level_confusion_matrix': vote['confusion_matrix'].tolist(),
         'mean_subject_accuracy': mean_subject_accuracy,
         'num_subjects': len(subject_groups),
         **subject_accuracies

@@ -188,6 +188,8 @@ class Trainer(object):
                         'val_voting_subject_acc': float(val_voting_results['overall_subject_acc']),
                         'test_voting_video_acc': float(test_voting_results['video_acc']),
                         'test_voting_subject_acc': float(test_voting_results['overall_subject_acc']),
+                        'val_voting_video_bacc': float(val_voting_results['video_bacc']),
+                        'test_voting_video_bacc': float(test_voting_results['video_bacc']),
                     })
 
                 self.training_logs.append(epoch_log)
@@ -200,8 +202,8 @@ class Trainer(object):
                     print("  Val  - N/A (no_val_subject mode)")
                 print(f"  Test - acc: {test_acc:.5f}, bacc: {test_bacc:.5f}, kappa: {test_kappa:.5f}, f1: {test_f1:.5f}")
                 if val_voting_results is not None and test_voting_results is not None:
-                    print(f"  Val Voting  - video_acc: {val_voting_results['video_acc']:.5f}, subject_acc: {val_voting_results['overall_subject_acc']:.5f}")
-                    print(f"  Test Voting - video_acc: {test_voting_results['video_acc']:.5f}, subject_acc: {test_voting_results['overall_subject_acc']:.5f}")
+                    print(f"  Val Voting  - video_acc: {val_voting_results['video_acc']:.5f}, video_bacc: {val_voting_results['video_bacc']:.5f}, subject_acc: {val_voting_results['overall_subject_acc']:.5f}")
+                    print(f"  Test Voting - video_acc: {test_voting_results['video_acc']:.5f}, video_bacc: {test_voting_results['video_bacc']:.5f}, subject_acc: {test_voting_results['overall_subject_acc']:.5f}")
                 print(f"  LR: {current_lr:.5f}, Time: {epoch_time/60:.2f} mins")
                 if has_val:
                     print("Val CM (chunk level):")
@@ -275,8 +277,8 @@ class Trainer(object):
             val_voting = best_metrics['val_voting_results']
             test_voting = best_metrics['test_voting_results']
             print(f"\nBest Voting Results (at best epoch):")
-            print(f"  Val  - video_acc: {val_voting['video_acc']:.5f}, subject_acc: {val_voting['overall_subject_acc']:.5f}")
-            print(f"  Test - video_acc: {test_voting['video_acc']:.5f}, subject_acc: {test_voting['overall_subject_acc']:.5f}")
+            print(f"  Val  - video_acc: {val_voting['video_acc']:.5f}, video_bacc: {val_voting['video_bacc']:.5f}, subject_acc: {val_voting['overall_subject_acc']:.5f}")
+            print(f"  Test - video_acc: {test_voting['video_acc']:.5f}, video_bacc: {test_voting['video_bacc']:.5f}, subject_acc: {test_voting['overall_subject_acc']:.5f}")
             print(f"\nBest Voting Confusion Matrices:")
             print("Val Voting CM (video level):")
             print(val_voting['video_cm'])
@@ -312,6 +314,8 @@ class Trainer(object):
                 'test_voting_subject_acc': float(test_voting['overall_subject_acc']),
                 'test_voting_subject_accs': {k: float(v) for k, v in test_voting['subject_accs'].items()},
                 'test_voting_video_cm': test_voting['video_cm'].tolist(),
+                'val_voting_video_bacc': float(val_voting['video_bacc']),
+                'test_voting_video_bacc': float(test_voting['video_bacc']),
             })
 
         # 儲存模型（只保存一個最佳模型，基於val_bacc）

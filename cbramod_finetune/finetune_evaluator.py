@@ -8,6 +8,56 @@ import re
 from collections import defaultdict, Counter
 
 
+def _vote_tied(preds):
+    """Sorted classes with most votes."""
+    counts = Counter(int(p) for p in preds)
+    top = max(counts.values())
+    return sorted(c for c, k in counts.items() if k == top)
+
+
+def paper_video_vote(video_items, n_classes=None):
+    """Paper rule: ties get 0.5."""
+    items = [(int(y), [int(p) for p in preds]) for y, preds in video_items]
+    seen = [y for y, _ in items] + [p for _, preds in items for p in preds]
+    if seen and min(seen) < 0:
+        raise ValueError("negative class label")
+    n = max([int(n_classes or 0)] + [c + 1 for c in seen])
+    cm = np.zeros((n, n), dtype=float)
+    tied_sets, credits = [], []
+    for y, preds in items:
+        if not preds:
+            raise ValueError("video without chunks")
+        tied = _vote_tied(preds)
+        if y not in tied:
+            credit = 0.0
+            for c in tied:
+                cm[y, c] += 1.0 / len(tied)
+        elif len(tied) == 1:
+            credit = 1.0
+            cm[y, y] += 1.0
+        else:
+            credit = 0.5
+            cm[y, y] += 0.5
+            for c in tied:
+                if c != y:
+                    cm[y, c] += 0.5 / (len(tied) - 1)
+        tied_sets.append(tied)
+        credits.append(credit)
+    truths = np.array([y for y, _ in items], dtype=int)
+    credit_arr = np.array(credits, dtype=float)
+    # recall over present classes
+    recalls = {c: float(credit_arr[truths == c].mean()) for c in sorted(set(truths.tolist()))}
+    return {
+        'tied': tied_sets,
+        'credit': credits,
+        'pred': [t[0] for t in tied_sets],
+        'accuracy': float(credit_arr.mean()) if credits else 0.0,
+        'recall': recalls,
+        'balanced_accuracy': float(np.mean(list(recalls.values()))) if recalls else 0.0,
+        'confusion_matrix': cm,
+    }
+
+
 class Evaluator:
     def __init__(self, params, data_loader):
         self.params = params
@@ -263,12 +313,7 @@ class Evaluator:
         if not preds_list:
             return None, 0.0
         
-        # 统计每个类别的得票数
-        vote_counts = Counter(preds_list)
-        max_votes = max(vote_counts.values())
-        
-        # 找出得票最多的类别（可能多个）
-        winners = [label for label, count in vote_counts.items() if count == max_votes]
+        winners = _vote_tied(preds_list)
         
         if len(winners) == 1:
             # 没有平票，返回单一结果
@@ -291,6 +336,7 @@ class Evaluator:
         Returns:
             dict: 包含以下指标
                 - video_acc: 视频级别的准确率（考虑平票）
+                - video_bacc: video-level balanced accuracy
                 - subject_accs: 每个subject的准确率字典
                 - overall_subject_acc: 所有subject的平均准确率
                 - video_results: 详细的视频级别结果
@@ -340,17 +386,18 @@ class Evaluator:
         print(f"\n找到 {len(video_groups)} 个视频")
         
         # 对每个视频进行投票
+        video_keys = sorted(video_groups.keys())
+        vote = paper_video_vote(
+            [(video_groups[k]['truths'][0], video_groups[k]['preds']) for k in video_keys],
+            n_classes=self.params.num_of_classes)
         video_results = []
         video_correct = 0
         video_total = 0
         
         subject_results = defaultdict(lambda: {'correct': 0, 'total': 0})
         
-        # 用于混淆矩阵：收集视频级别的真实标签和投票预测
-        video_truths = []
-        video_preds = []
-        
-        for (subject_id, video_index), group in sorted(video_groups.items()):
+        for (subject_id, video_index), tied, score in zip(video_keys, vote['tied'], vote['credit']):
+            group = video_groups[(subject_id, video_index)]
             preds_list = group['preds']
             # 同一视频的所有chunks应该有相同的真实标签
             truth_label = group['truths'][0]
@@ -359,46 +406,17 @@ class Evaluator:
             if not all(t == truth_label for t in group['truths']):
                 print(f"Warning: Video (subject_{subject_id}, video_{video_index}) has inconsistent truth labels!")
             
-            # 投票
-            voted_label, _ = self.vote_majority(preds_list)
-            
-            # 计算得分和用于混淆矩阵的预测标签
-            # 对于平票情况，选择第一个候选项用于混淆矩阵（或真实标签如果在候选中）
-            if isinstance(voted_label, list):
-                # 平票情况
-                if truth_label in voted_label:
-                    score = 0.5
-                    # 如果真实标签在候选中，使用真实标签（这样混淆矩阵对角线会增加）
-                    cm_pred_label = truth_label
-                else:
-                    score = 0.0
-                    # 否则使用第一个候选项
-                    cm_pred_label = voted_label[0]
-                vote_result_str = f"{voted_label} (tie)"
-            else:
-                # 单一结果
-                if voted_label == truth_label:
-                    score = 1.0
-                else:
-                    score = 0.0
-                cm_pred_label = voted_label
-                vote_result_str = str(voted_label)
-            
             video_correct += score
             video_total += 1
             
             subject_results[subject_id]['correct'] += score
             subject_results[subject_id]['total'] += 1
             
-            # 收集用于混淆矩阵的数据
-            video_truths.append(int(truth_label))
-            video_preds.append(int(cm_pred_label))
-            
             video_results.append({
                 'subject_id': subject_id,
                 'video_index': video_index,
                 'truth': int(truth_label),
-                'voted_pred': voted_label if not isinstance(voted_label, list) else voted_label,
+                'voted_pred': tied[0] if len(tied) == 1 else tied,
                 'chunks_preds': preds_list,
                 'score': score,
                 'num_chunks': len(preds_list)
@@ -406,6 +424,7 @@ class Evaluator:
         
         # 计算指标
         video_acc = video_correct / video_total if video_total > 0 else 0.0
+        video_bacc = vote['balanced_accuracy']
         
         # 计算每个subject的准确率
         subject_accs = {}
@@ -417,11 +436,10 @@ class Evaluator:
         overall_subject_acc = np.mean(list(subject_accs.values())) if subject_accs else 0.0
         
         # 计算混淆矩阵（视频级别）
-        video_truths_array = np.array(video_truths)
-        video_preds_array = np.array(video_preds)
-        video_cm = confusion_matrix(video_truths_array, video_preds_array)
+        video_cm = vote['confusion_matrix']
         
         print(f"\n视频级别准确率: {video_acc:.4f} ({video_correct:.1f}/{video_total})")
+        print(f"Video-level bAcc: {video_bacc:.4f}")
         print(f"\n各Subject准确率:")
         for subject_id, acc in sorted(subject_accs.items()):
             print(f"  Subject {subject_id}: {acc:.4f} ({subject_results[subject_id]['correct']:.1f}/{subject_results[subject_id]['total']})")
@@ -431,6 +449,7 @@ class Evaluator:
         
         return {
             'video_acc': video_acc,
+            'video_bacc': video_bacc,
             'video_correct': video_correct,
             'video_total': video_total,
             'subject_accs': subject_accs,

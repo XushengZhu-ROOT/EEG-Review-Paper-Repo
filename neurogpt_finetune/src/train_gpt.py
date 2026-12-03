@@ -70,7 +70,7 @@ sys.path.insert(0, os.path.join(script_path, "../"))
 from batcher.base import EEGDataset
 from decoder.make_decoder import make_decoder
 from embedder.make import make_embedder
-from trainer.make import make_trainer, compute_voting_metrics, extract_video_index, extract_subject_id
+from trainer.make import make_trainer, compute_voting_metrics, extract_video_index, extract_subject_id, video_vote_metrics
 from trainer.base import Trainer
 from decoder.unembedder import make_unembedder
 
@@ -1546,9 +1546,6 @@ def train(config: Dict = None) -> Trainer:
                 )
                 
                 # 计算视频级别的预测和标签用于混淆矩阵
-                from collections import Counter
-                video_predictions = []
-                video_labels = []
                 video_groups = {}
                 
                 for i, epoch_id in enumerate(chunk_epoch_ids):
@@ -1562,41 +1559,16 @@ def train(config: Dict = None) -> Trainer:
                         video_groups[video_key]['preds'].append(int(chunk_predictions_array[i]))
                         video_groups[video_key]['label'] = int(chunk_labels[i])
                 
-                # 进行投票得到视频级别的预测
-                for video_key, video_data in video_groups.items():
-                    preds = video_data['preds']
-                    true_label = video_data['label']
-                    
-                    if len(preds) == 0:
-                        continue
-                    
-                    # 多数投票
-                    vote_counts = Counter(preds)
-                    max_votes = max(vote_counts.values())
-                    majority_classes = [cls for cls, count in vote_counts.items() if count == max_votes]
-                    
-                    if len(majority_classes) == 1:
-                        video_pred = majority_classes[0]
-                    else:
-                        # 平票情况：如果真实标签在候选中，选择它；否则选择第一个
-                        if true_label in majority_classes:
-                            video_pred = true_label
-                        else:
-                            video_pred = majority_classes[0]
-                    
-                    video_predictions.append(video_pred)
-                    video_labels.append(true_label)
-                
-                video_predictions = np.array(video_predictions)
-                video_labels = np.array(video_labels)
-                
                 # 计算混淆矩阵
-                from sklearn.metrics import confusion_matrix
                 import matplotlib.pyplot as plt
                 import seaborn as sns
                 
                 num_classes = 6  # emotion 6分类（移除neutral后）
-                cm = confusion_matrix(video_labels, video_predictions, labels=list(range(num_classes)))
+                # Fractional cm, paper rule
+                cm = video_vote_metrics(
+                    [(d['label'], d['preds']) for d in video_groups.values()],
+                    n_classes=num_classes,
+                )['confusion_matrix']
                 
                 # 保存混淆矩阵为CSV
                 cm_df = pd.DataFrame(
@@ -1613,7 +1585,7 @@ def train(config: Dict = None) -> Trainer:
                 sns.heatmap(
                     cm, 
                     annot=True, 
-                    fmt='d', 
+                    fmt='.4g',
                     cmap='Blues',
                     xticklabels=[f'Class {i}' for i in range(num_classes)],
                     yticklabels=[f'Class {i}' for i in range(num_classes)]

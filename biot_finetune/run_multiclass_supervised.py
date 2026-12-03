@@ -124,11 +124,12 @@ def majority_voting_with_tie_handling(chunk_predictions, true_label):
         return 0.0, None
     
     # 统计每个类别的票数
-    vote_counts = Counter(chunk_predictions)
+    vote_counts = Counter(int(p) for p in chunk_predictions)
     max_votes = max(vote_counts.values())
     
     # 找出得票最多的类别
-    winners = [label for label, count in vote_counts.items() if count == max_votes]
+    winners = sorted(label for label, count in vote_counts.items() if count == max_votes)  # label-free order
+    true_label = int(true_label)
     
     if len(winners) == 1:
         # 只有一个最高票数，正常情况
@@ -143,6 +144,43 @@ def majority_voting_with_tie_handling(chunk_predictions, true_label):
         else:
             # 真实标签不在平票候选中，得0.0分
             return 0.0, winners
+
+def video_vote_metrics(videos, n_classes):
+    """Paper vote rule, fractional cm."""
+    # items: (chunk_preds, true_label)
+    cm = np.zeros((n_classes, n_classes), dtype=float)
+    tied_sets, credits, labels = [], [], []
+    for chunk_preds, true_label in videos:
+        score, vote_result = majority_voting_with_tie_handling(chunk_preds, true_label)
+        if vote_result is None:
+            tied = []
+        elif isinstance(vote_result, list):
+            tied = vote_result
+        else:
+            tied = [vote_result]
+        y = int(true_label)
+        if score == 0.5:  # tie containing y
+            cm[y, y] += 0.5
+            for c in tied:
+                if c != y:
+                    cm[y, c] += 0.5 / (len(tied) - 1)
+        else:
+            for c in tied:
+                cm[y, c] += 1.0 / len(tied)
+        tied_sets.append(tied)
+        credits.append(score)
+        labels.append(y)
+    credits = np.asarray(credits, dtype=float)
+    labels = np.asarray(labels, dtype=int)
+    recalls = {int(c): float(credits[labels == c].mean()) for c in np.unique(labels)}
+    return {
+        'tied': tied_sets,
+        'credits': credits,
+        'recalls': recalls,
+        'accuracy': float(credits.mean()) if len(credits) else float('nan'),
+        'balanced_accuracy': float(np.mean(list(recalls.values()))) if recalls else float('nan'),
+        'confusion_matrix': cm,
+    }
 
 def compute_video_level_metrics(preds, targets, epoch_ids):
     """
@@ -177,59 +215,44 @@ def compute_video_level_metrics(preds, targets, epoch_ids):
         video_groups[video_key]['subject_id'] = subject_id
     
     # 对每个视频进行投票
-    video_preds = []
-    video_targets = []
-    video_scores = []
+    video_keys = list(video_groups.keys())
+    vote = video_vote_metrics(
+        [(video_groups[k]['chunk_preds'], video_groups[k]['true_label']) for k in video_keys],
+        preds.shape[1],
+    )
+    video_scores = vote['credits']
     video_details = []  # 用于详细日志
     
-    for video_key, video_data in video_groups.items():
-        chunk_preds = video_data['chunk_preds']
-        true_label = video_data['true_label']
-        
-        score, vote_result = majority_voting_with_tie_handling(chunk_preds, true_label)
-        video_scores.append(score)
-        video_targets.append(true_label)
-        
-        # vote_result可能是int（单个结果）或list（平票）
-        if isinstance(vote_result, list):
-            # 平票情况，使用第一个作为预测（但分数已经是0.5或0.0）
-            video_preds.append(vote_result[0])
-        else:
-            video_preds.append(vote_result)
-        
+    for i, video_key in enumerate(video_keys):
+        tied = vote['tied'][i]
         video_details.append({
             'video_key': video_key,
-            'chunk_predictions': chunk_preds,
-            'vote_result': vote_result,
-            'true_label': int(true_label),
-            'score': score
+            'chunk_predictions': video_groups[video_key]['chunk_preds'],
+            'vote_result': tied[0] if len(tied) == 1 else tied,
+            'true_label': int(video_groups[video_key]['true_label']),
+            'score': float(video_scores[i])
         })
     
-    video_preds = np.array(video_preds)
-    video_targets = np.array(video_targets)
-    video_scores = np.array(video_scores)
+    # confusion matrix
+    video_cm = vote['confusion_matrix']  # fractional, paper rule
+    cm_true, cm_pred = np.nonzero(video_cm)  # weighted cm cells
+    cm_weight = video_cm[cm_true, cm_pred]
     
     # 计算视频级别指标
-    video_accuracy = np.mean(video_scores)  # 平均得分（考虑0.5分的情况）
-    video_strict_accuracy = accuracy_score(video_targets, video_preds)  # 严格准确率（不考虑0.5分）
-    video_f1_macro = f1_score(video_targets, video_preds, average='macro', zero_division=0)
-    video_f1_weighted = f1_score(video_targets, video_preds, average='weighted', zero_division=0)
-    video_cohen_kappa = cohen_kappa_score(video_targets, video_preds)
-    video_balanced_accuracy = balanced_accuracy_score(video_targets, video_preds)
-    
-    # 计算混淆矩阵
-    video_cm = confusion_matrix(video_targets, video_preds)
+    video_accuracy = vote['accuracy']  # mean credit
+    video_strict_accuracy = float(np.mean(video_scores == 1.0))  # ties earn nothing
+    video_f1_macro = f1_score(cm_true, cm_pred, average='macro', zero_division=0, sample_weight=cm_weight)
+    video_f1_weighted = f1_score(cm_true, cm_pred, average='weighted', zero_division=0, sample_weight=cm_weight)
+    video_cohen_kappa = cohen_kappa_score(cm_true, cm_pred, sample_weight=cm_weight)
+    video_balanced_accuracy = vote['balanced_accuracy']
     
     # 按subject计算准确率
     subject_accuracies = {}
     subject_groups = defaultdict(lambda: {'scores': [], 'count': 0})
     
-    for video_key, video_data in video_groups.items():
-        subject_id = video_data['subject_id']
-        chunk_preds = video_data['chunk_preds']
-        true_label = video_data['true_label']
-        score, _ = majority_voting_with_tie_handling(chunk_preds, true_label)
-        subject_groups[subject_id]['scores'].append(score)
+    for i, video_key in enumerate(video_keys):
+        subject_id = video_groups[video_key]['subject_id']
+        subject_groups[subject_id]['scores'].append(video_scores[i])
         subject_groups[subject_id]['count'] += 1
     
     for subject_id, data in subject_groups.items():
@@ -613,26 +636,15 @@ class LitModel_finetune(pl.LightningModule):
             test_result["chunk_confusion_matrix"] = chunk_cm.tolist()
             
             # 计算分类报告（基于视频级别）
-            # 从video_groups重建预测和标签
+            # from fractional video cm
             try:
-                video_preds_for_report = []
-                video_targets_for_report = []
-                for video_detail in video_metrics.get("video_details", []):
-                    # video_detail是字典，包含vote_result和true_label
-                    vote_result = video_detail.get('vote_result', None)
-                    true_label = video_detail.get('true_label', None)
-                    
-                    if vote_result is not None and true_label is not None:
-                        # vote_result可能是int（单个结果）或list（平票）
-                        if isinstance(vote_result, list):
-                            video_preds_for_report.append(vote_result[0])
-                        else:
-                            video_preds_for_report.append(vote_result)
-                        video_targets_for_report.append(int(true_label))
+                report_cm = np.array(video_metrics["video_confusion_matrix"])
+                cm_true, cm_pred = np.nonzero(report_cm)
                 
-                if len(video_preds_for_report) > 0:
+                if len(cm_true) > 0:
                     class_report = classification_report(
-                        video_targets_for_report, video_preds_for_report,
+                        cm_true, cm_pred,
+                        sample_weight=report_cm[cm_true, cm_pred],
                         output_dict=True,
                         zero_division=0
                     )

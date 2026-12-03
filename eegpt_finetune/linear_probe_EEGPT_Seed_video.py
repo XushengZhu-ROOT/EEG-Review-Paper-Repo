@@ -126,44 +126,52 @@ def extract_subject_id(epoch_id: str) -> int:
         return int(match.group(1))
     return None
 
-def majority_vote_with_tie_handling(predictions: np.ndarray, true_label: int):
-    """
-    多数投票，处理平票情况
-    
-    Args:
-        predictions: 同一视频所有chunks的预测结果 (n_chunks,)
-        true_label: 真实标签
-    
-    Returns:
-        (predicted_label, score)
-        score: 1.0 (完全正确), 0.5 (平票且真实标签在候选中), 0.0 (错误)
-    """
-    if len(predictions) == 0:
-        return -1, 0.0
-    
-    # 统计每个类别的投票数
-    unique, counts = np.unique(predictions, return_counts=True)
-    max_count = np.max(counts)
-    
-    # 找出得票最多的类别（可能有多个）
-    winners = unique[counts == max_count]
-    
-    if len(winners) == 1:
-        # 单一获胜者
-        predicted_label = winners[0]
-        score = 1.0 if predicted_label == true_label else 0.0
-    else:
-        # 平票情况
-        if true_label in winners:
-            # 真实标签在平票候选中，选择真实标签，得0.5分
-            predicted_label = true_label
-            score = 0.5
+def video_vote_metrics(videos, n_classes=None):
+    """Paper majority vote, video level."""
+    # videos: (true_label, chunk_preds) pairs
+    labels = np.array([int(y) for y, _ in videos], dtype=int)
+    if n_classes is None:
+        seen = labels.tolist() + [int(p) for _, ps in videos for p in ps]
+        n_classes = max(seen) + 1 if seen else 0
+    cm = np.zeros((n_classes, n_classes), dtype=float)
+    picks, credits, n_ties = [], [], 0
+    for (_, preds), y in zip(videos, labels):
+        classes, counts = np.unique(np.asarray(preds, dtype=int), return_counts=True)
+        if len(classes) == 0:
+            picks.append(-1)
+            credits.append(0.0)
+            continue
+        tied = classes[counts == counts.max()]
+        # Smallest tied class, label-free
+        picks.append(int(tied[0]))
+        n_ties += int(len(tied) > 1)
+        if len(tied) == 1:
+            credits.append(1.0 if tied[0] == y else 0.0)
+            cm[y, tied[0]] += 1.0
+        elif y in tied:
+            credits.append(0.5)
+            cm[y, y] += 0.5
+            cm[y, tied[tied != y]] += 0.5 / (len(tied) - 1)
         else:
-            # 真实标签不在平票候选中，选择第一个候选项，得0.0分
-            predicted_label = winners[0]
-            score = 0.0
-    
-    return predicted_label, score
+            credits.append(0.0)
+            cm[y, tied] += 1.0 / len(tied)
+    credits = np.array(credits, dtype=float)
+    # Recall over present classes only
+    recalls = {int(c): float(credits[labels == c].mean()) for c in np.unique(labels)}
+    return {
+        "picks": picks,
+        "credits": credits.tolist(),
+        "recalls": recalls,
+        "accuracy": float(credits.mean()) if len(credits) else 0.0,
+        "balanced_accuracy": float(np.mean(list(recalls.values()))) if recalls else 0.0,
+        "confusion_matrix": cm,
+        "n_ties": n_ties,
+    }
+
+def majority_vote_with_tie_handling(predictions: np.ndarray, true_label: int):
+    """Single video, paper rule."""
+    vote = video_vote_metrics([(true_label, predictions)])
+    return vote["picks"][0], vote["credits"][0]
 
 
 class SEEDEEGDataset(torch.utils.data.Dataset):
@@ -423,7 +431,7 @@ class LitEEGPTCausal(pl.LightningModule):
             video_groups[key].append((int(pred), int(true_label)))
         
         # 对每个视频进行majority voting
-        video_results = []
+        video_keys, vote_inputs = [], []
         for (subject_id, video_index), chunks in video_groups.items():
             predictions = np.array([p for p, _ in chunks])
             true_labels = np.array([t for _, t in chunks])
@@ -433,13 +441,19 @@ class LitEEGPTCausal(pl.LightningModule):
             if not np.all(true_labels == true_label):
                 print(f"[warn] Video (subject={subject_id}, video={video_index}) has inconsistent true labels")
             
-            # Majority vote
-            pred_label, score = majority_vote_with_tie_handling(predictions, true_label)
-            video_results.append((subject_id, video_index, pred_label, true_label, score))
+            video_keys.append((subject_id, video_index))
+            vote_inputs.append((true_label, predictions))
         
-        if len(video_results) == 0:
+        if len(vote_inputs) == 0:
             return {"accuracy": 0.0, "balanced_accuracy": 0.0}
         
+        # Paper tie rule, all videos
+        vote = video_vote_metrics(vote_inputs, self.num_class)
+        video_results = [
+            (s, v, p, t, c)
+            for (s, v), (t, _), p, c in zip(video_keys, vote_inputs, vote["picks"], vote["credits"])
+        ]
+
         # 计算视频级别指标
         video_scores = np.array([score for _, _, _, _, score in video_results])
         video_acc = float(video_scores.mean())
@@ -455,21 +469,12 @@ class LitEEGPTCausal(pl.LightningModule):
         for subject_id, scores in subject_results.items():
             subject_accuracies[subject_id] = float(np.mean(scores))
         
-        # 视频级别的类别指标
-        video_true = np.array([true_label for _, _, _, true_label, _ in video_results])
-        video_pred = np.array([pred_label for _, _, pred_label, _, _ in video_results])
-        
-        per_class_acc = []
-        for c in range(self.num_class):
-            mask = (video_true == c)
-            if mask.sum() > 0:
-                per_class_acc.append(float((video_pred[mask] == c).sum() / mask.sum()))
-            else:
-                per_class_acc.append(0.0)
-        
-        bacc = float(np.mean(per_class_acc))
-        
-        cm_video = confusion_matrix(video_true, video_pred, labels=list(range(self.num_class)))
+        # Credit recall; absent class 0.0
+        per_class_acc = [vote["recalls"].get(c, 0.0) for c in range(self.num_class)]
+        # bAcc over present classes
+        bacc = vote["balanced_accuracy"]
+        # Fractional float confusion matrix
+        cm_video = vote["confusion_matrix"]
         
         return {
             "accuracy": video_acc,
@@ -479,6 +484,8 @@ class LitEEGPTCausal(pl.LightningModule):
             "subject_accuracies": subject_accuracies,
             "n_videos": len(video_results),
             "n_subjects": len(subject_accuracies),
+            "present_classes": sorted(vote["recalls"]),
+            "n_tied_videos": vote["n_ties"],
         }
     
     def forward(self, x):

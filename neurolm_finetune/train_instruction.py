@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
-from sklearn.metrics import confusion_matrix, balanced_accuracy_score
+from sklearn.metrics import confusion_matrix, balanced_accuracy_score, cohen_kappa_score, f1_score
 
 from model.model_neurolm import NeuroLM
 from model.model import GPTConfig
@@ -965,7 +965,43 @@ def extract_subject_id(epoch_id):
         return int(match.group(1))
     return None
 
-def vote_predictions(chunk_preds, chunk_targets, epoch_ids):
+def video_vote_metrics(videos, num_classes):
+    """Paper vote rule, fractional cm."""
+    from collections import Counter
+    # items: (chunk_preds, true_label)
+    cm = np.zeros((num_classes, num_classes), dtype=float)
+    tied_sets, credits, labels = [], [], []
+    for chunk_preds, true_label in videos:
+        counts = Counter(int(p) for p in chunk_preds if p != -1)  # skip failed chunks
+        top = max(counts.values(), default=0)
+        tied = sorted(c for c, n in counts.items() if n == top)
+        y = int(true_label)
+        if len(tied) >= 2 and y in tied:  # partial credit
+            credit = 0.5
+            cm[y, y] += 0.5
+            for c in tied:
+                if c != y:
+                    cm[y, c] += 0.5 / (len(tied) - 1)
+        else:
+            credit = 1.0 if tied == [y] else 0.0
+            for c in tied:
+                cm[y, c] += 1.0 / len(tied)
+        tied_sets.append(tied)
+        credits.append(credit)
+        labels.append(y)
+    credits = np.asarray(credits, dtype=float)
+    labels = np.asarray(labels, dtype=int)
+    recalls = {int(c): float(credits[labels == c].mean()) for c in np.unique(labels)}
+    return {
+        'tied': tied_sets,
+        'credits': credits,
+        'recalls': recalls,
+        'accuracy': float(credits.mean()) if len(credits) else float('nan'),
+        'balanced_accuracy': float(np.mean(list(recalls.values()))) if recalls else float('nan'),
+        'confusion_matrix': cm,
+    }
+
+def vote_predictions(chunk_preds, chunk_targets, epoch_ids, num_classes):
     """
     对同一video的所有chunks进行投票，得到video级别的预测和真实标签
     
@@ -984,6 +1020,7 @@ def vote_predictions(chunk_preds, chunk_targets, epoch_ids):
             'chunk_preds': 该video的所有chunk预测,
             'num_chunks': chunk数量
         }
+        vote: video_vote_metrics output
     """
     # 按video_index分组
     video_groups = {}
@@ -1007,50 +1044,34 @@ def vote_predictions(chunk_preds, chunk_targets, epoch_ids):
         video_groups[key]['epoch_ids'].append(epoch_id)
     
     # 对每个video进行投票
+    vote = video_vote_metrics(
+        [(group['preds'], group['targets'][0]) for group in video_groups.values()],
+        num_classes,
+    )
     video_results = []
-    for (subject_id, video_index), group in video_groups.items():
+    for i, ((subject_id, video_index), group) in enumerate(video_groups.items()):
         preds = group['preds']
         targets = group['targets']
         
         # 过滤掉预测失败的chunks (-1)
         valid_preds = [p for p in preds if p != -1]
         
-        if len(valid_preds) == 0:
+        tied = vote['tied'][i]  # sorted, label-free
+        if len(tied) == 0:
             # 所有chunks都预测失败
             video_pred = -1
-            vote_score = 0.0
+        elif len(tied) == 1:
+            # no tie
+            video_pred = tied[0]
         else:
-            # 多数投票
-            from collections import Counter
-            pred_counts = Counter(valid_preds)
-            max_count = max(pred_counts.values())
-            max_labels = [label for label, count in pred_counts.items() if count == max_count]
-            
-            if len(max_labels) == 1:
-                # 没有平票
-                video_pred = max_labels[0]
-            else:
-                # 平票：如果有多个标签得票相同
-                video_pred = max_labels  # 保存所有平票标签
+            # tie: keep all
+            video_pred = tied  # sorted tied labels
         
         # 真实标签（应该所有chunks相同，取第一个）
         video_target = targets[0] if targets else None
         
         # 计算投票得分
-        if video_pred == -1:
-            vote_score = 0.0
-        elif isinstance(video_pred, list):
-            # 平票情况
-            if video_target in video_pred:
-                vote_score = 0.5  # 真实标签在平票候选中
-            else:
-                vote_score = 0.0  # 真实标签不在平票候选中
-        else:
-            # 正常投票结果
-            if video_pred == video_target:
-                vote_score = 1.0
-            else:
-                vote_score = 0.0
+        vote_score = float(vote['credits'][i])
         
         video_results.append({
             'video_index': video_index,
@@ -1064,7 +1085,7 @@ def vote_predictions(chunk_preds, chunk_targets, epoch_ids):
             'num_valid_chunks': len(valid_preds)
         })
     
-    return video_results
+    return video_results, vote
 
 @torch.no_grad()
 def evaluate(model, dataset_info, dataloader, decode):
@@ -1321,7 +1342,7 @@ def evaluate(model, dataset_info, dataloader, decode):
     # 如果使用投票机制（SEED7），进行视频级别投票
     if use_voting and len(epoch_ids) > 0:
         # 进行投票，得到视频级别的预测
-        video_results = vote_predictions(preds_raw.tolist(), targets.tolist(), epoch_ids)
+        video_results, vote = vote_predictions(preds_raw.tolist(), targets.tolist(), epoch_ids, dataset_info['num_classes'])
         
         # 提取视频级别的预测和真实标签
         video_preds = [r['video_pred'] for r in video_results]
@@ -1331,19 +1352,25 @@ def evaluate(model, dataset_info, dataloader, decode):
         # 过滤掉预测失败的视频
         valid_video_mask = np.array([p != -1 for p in video_preds])
         if valid_video_mask.sum() > 0:
-            video_preds_valid = np.array([video_preds[i] for i in range(len(video_preds)) if valid_video_mask[i]])
-            video_targets_valid = np.array([video_targets[i] for i in range(len(video_targets)) if valid_video_mask[i]])
-            
-            # 转换预测为one-hot（作为概率），目标保持整数格式
-            # get_metrics 期望：preds 是 one-hot (n_samples, n_classes)，targets 是整数 (n_samples,)
-            video_preds_onehot = np.array([np.eye(dataset_info['num_classes'])[p] for p in video_preds_valid])
-            
-            # 计算视频级别的指标（使用投票后的预测）
-            results = get_metrics(video_preds_onehot, video_targets_valid, dataset_info['metrics'], dataset_info['is_binary'])
+            # paper rule, all videos
+            all_labels = np.arange(dataset_info['num_classes'])
+            video_cm = vote['confusion_matrix']
+            cm_true, cm_pred = np.nonzero(video_cm)  # weighted cm cells
+            cm_weight = video_cm[cm_true, cm_pred]
+            no_vote = [t for p, t in zip(video_preds, video_targets) if p == -1]  # count as wrong
+            cm_true = np.concatenate([cm_true, np.asarray(no_vote, dtype=int)])
+            cm_pred = np.concatenate([cm_pred, np.full(len(no_vote), -1, dtype=int)])
+            cm_weight = np.concatenate([cm_weight, np.ones(len(no_vote))])
+            video_scores = {
+                'accuracy': vote['accuracy'],
+                'balanced_accuracy': vote['balanced_accuracy'],
+                'cohen_kappa': float(cohen_kappa_score(cm_true, cm_pred, sample_weight=cm_weight)),
+                'f1_weighted': float(f1_score(cm_true, cm_pred, labels=all_labels, average='weighted',
+                                              sample_weight=cm_weight, zero_division=0)),
+            }
+            results = {m: video_scores[m] for m in dataset_info['metrics'] if m in video_scores}
             
             # 计算视频级别的混淆矩阵
-            all_labels = np.arange(dataset_info['num_classes'])
-            video_cm = confusion_matrix(video_targets_valid, video_preds_valid, labels=all_labels)
             results['video_confusion_matrix'] = video_cm.tolist()
             results['video_confusion_matrix_labels'] = all_labels.tolist()
             

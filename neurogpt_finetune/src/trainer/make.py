@@ -320,6 +320,49 @@ def extract_subject_id(epoch_id: str) -> int:
     return None
 
 
+def video_vote_metrics(videos, n_classes=None):
+    """Paper majority vote, video level."""
+    # videos: (true_label, chunk_preds) pairs
+    labels = np.array([int(y) for y, _ in videos], dtype=int)
+    if n_classes is None:
+        seen = labels.tolist() + [int(p) for _, ps in videos for p in ps]
+        n_classes = max(seen) + 1 if seen else 0
+    cm = np.zeros((n_classes, n_classes), dtype=float)
+    picks, credits, n_ties = [], [], 0
+    for (_, preds), y in zip(videos, labels):
+        classes, counts = np.unique(np.asarray(preds, dtype=int), return_counts=True)
+        if len(classes) == 0:
+            picks.append(-1)
+            credits.append(0.0)
+            continue
+        tied = classes[counts == counts.max()]
+        # Smallest tied class, label-free
+        picks.append(int(tied[0]))
+        n_ties += int(len(tied) > 1)
+        if len(tied) == 1:
+            credits.append(1.0 if tied[0] == y else 0.0)
+            cm[y, tied[0]] += 1.0
+        elif y in tied:
+            credits.append(0.5)
+            cm[y, y] += 0.5
+            cm[y, tied[tied != y]] += 0.5 / (len(tied) - 1)
+        else:
+            credits.append(0.0)
+            cm[y, tied] += 1.0 / len(tied)
+    credits = np.array(credits, dtype=float)
+    # Recall over present classes only
+    recalls = {int(c): float(credits[labels == c].mean()) for c in np.unique(labels)}
+    return {
+        "picks": picks,
+        "credits": credits.tolist(),
+        "recalls": recalls,
+        "accuracy": float(credits.mean()) if len(credits) else 0.0,
+        "balanced_accuracy": float(np.mean(list(recalls.values()))) if recalls else 0.0,
+        "confusion_matrix": cm,
+        "n_ties": n_ties,
+    }
+
+
 def compute_voting_metrics(predictions: np.ndarray, labels: np.ndarray, epoch_ids: List[str]) -> Dict[str, float]:
     """
     基于投票的评估指标计算
@@ -355,41 +398,10 @@ def compute_voting_metrics(predictions: np.ndarray, labels: np.ndarray, epoch_id
         video_groups[video_key]['subject_id'] = subject_id
     
     # 对每个视频进行投票
-    video_predictions = []
-    video_labels = []
-    video_scores = []  # 用于记录每个视频的得分（0, 0.5, 1）
-    
-    for video_key, video_data in video_groups.items():
-        preds = video_data['preds']
-        true_label = video_data['label']
-        
-        if len(preds) == 0:
-            continue
-        
-        # 多数投票
-        from collections import Counter
-        vote_counts = Counter(preds)
-        max_votes = max(vote_counts.values())
-        
-        # 找出所有得票最多的类别
-        majority_classes = [cls for cls, count in vote_counts.items() if count == max_votes]
-        
-        if len(majority_classes) == 1:
-            # 有唯一的多数类别
-            video_pred = majority_classes[0]
-            score = 1.0 if video_pred == true_label else 0.0
-        else:
-            # 平票情况
-            if true_label in majority_classes:
-                video_pred = true_label  # 如果真实标签在候选中，选择它
-                score = 0.5
-            else:
-                video_pred = majority_classes[0]  # 否则选择第一个（任意选择）
-                score = 0.0
-        
-        video_predictions.append(video_pred)
-        video_labels.append(true_label)
-        video_scores.append(score)
+    # Paper tie rule, all videos
+    vote = video_vote_metrics([(d['label'], d['preds']) for d in video_groups.values()])
+    video_predictions = vote['picks']
+    video_scores = vote['credits']
     
     if len(video_predictions) == 0:
         return {
@@ -399,30 +411,26 @@ def compute_voting_metrics(predictions: np.ndarray, labels: np.ndarray, epoch_id
         }
     
     video_predictions = np.array(video_predictions)
-    video_labels = np.array(video_labels)
     video_scores = np.array(video_scores)
     
     # 视频级别准确率（使用投票得分）
     video_accuracy = video_scores.mean()
     
-    # 视频级别平衡准确率（基于最终预测结果）
-    video_bacc = balanced_accuracy_score(video_labels, video_predictions)
+    # Credit recall, present classes
+    video_bacc = vote['balanced_accuracy']
     
     # 按subject分组计算准确率
     subject_accuracies = {}
-    subject_groups = defaultdict(lambda: {'preds': [], 'labels': []})
+    subject_groups = defaultdict(list)
     
     for i, (video_key, video_data) in enumerate(video_groups.items()):
         subject_id = video_data['subject_id']
         if subject_id is not None:
-            subject_groups[subject_id]['preds'].append(video_predictions[i])
-            subject_groups[subject_id]['labels'].append(video_labels[i])
+            subject_groups[subject_id].append(video_scores[i])
     
-    for subject_id, subject_data in subject_groups.items():
-        sub_preds = np.array(subject_data['preds'])
-        sub_labels = np.array(subject_data['labels'])
-        sub_accuracy = accuracy_score(sub_labels, sub_preds)
-        subject_accuracies[f'subject_{subject_id}_accuracy'] = sub_accuracy
+    for subject_id, sub_scores in subject_groups.items():
+        # Mean credit per subject
+        subject_accuracies[f'subject_{subject_id}_accuracy'] = float(np.mean(sub_scores))
     
     metrics = {
         'video_accuracy': round(video_accuracy, 4),
@@ -436,6 +444,7 @@ def compute_voting_metrics(predictions: np.ndarray, labels: np.ndarray, epoch_id
     # 计算平均subject准确率
     if len(subject_accuracies) > 0:
         metrics['avg_subject_accuracy'] = round(np.mean(list(subject_accuracies.values())), 4)
+    metrics['num_tied_videos'] = vote['n_ties']
     
     return metrics
 
