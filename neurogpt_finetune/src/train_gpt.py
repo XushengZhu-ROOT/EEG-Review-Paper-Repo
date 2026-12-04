@@ -62,7 +62,12 @@ if not hasattr(torch, '_six'):
     # This is necessary because deepspeed does 'from torch._six import inf' at module level
     sys.modules['torch._six'] = torch._six
 
-from utils import read_threshold_sub, list_motor_files_by_subject, list_stress_files_by_subject
+from utils import (
+    read_threshold_sub,
+    list_motor_files_by_subject,
+    list_stress_files_by_subject,
+    list_kaggleern_files_by_subject,
+)
 
 script_path = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(script_path, "../"))
@@ -194,6 +199,45 @@ def prepare_stress_dataset_subject_independent(
         ovlp=ovlp, root_path=downstream_path, matrix_p_path=matrix_p_path, gpt_only=gpt_only,
         return_sample_id=True,
     )
+    return train_dataset, validation_dataset, test_dataset
+
+
+def prepare_kaggleern_dataset_subject_independent(
+    downstream_path, test_subject, val_subject, fold_idx, matrix_p_path, chunk_len, num_chunks, ovlp, gpt_only,
+):
+    """KaggleERN LOSO split, pooled folders."""
+    subject_to_files = list_kaggleern_files_by_subject(downstream_path)
+    subjects = sorted(subject_to_files.keys(), key=lambda s: int(s[1:]))
+    n_subjects = len(subjects)
+    if n_subjects < 3:
+        raise ValueError(f"Need at least 3 subjects for subject-independent split, got {n_subjects}: {subjects}")
+    expected = (subjects[fold_idx % n_subjects], subjects[(fold_idx + 1) % n_subjects])
+    if not 0 <= fold_idx < n_subjects or (test_subject, val_subject) != expected:
+        raise ValueError(
+            f"Fold {fold_idx} of {n_subjects} needs (test, val) = {expected}, "
+            f"got {(test_subject, val_subject)}; subjects: {subjects}"
+        )
+
+    train_subjects = [s for s in subjects if s not in expected]
+    train_files = [f for s in train_subjects for f in subject_to_files[s]]
+    val_files = subject_to_files[val_subject]
+    test_files = subject_to_files[test_subject]
+
+    print("=" * 70)
+    print(f"[split_mode=subject_independent] fold={fold_idx} test={test_subject} val={val_subject} "
+          f"train={len(train_subjects)} subjects")
+    print(f"  All subjects ({n_subjects}): {subjects}")
+    print(f"  Train subjects: {train_subjects}")
+    print(f"  file counts: train={len(train_files)} val={len(val_files)} test={len(test_files)}")
+    print("=" * 70)
+
+    common = dict(
+        sample_keys=["inputs", "attention_mask"], chunk_len=chunk_len, num_chunks=num_chunks,
+        ovlp=ovlp, root_path=downstream_path, matrix_p_path=matrix_p_path, gpt_only=gpt_only,
+    )
+    train_dataset = KaggleERNDataset(train_files, **common)
+    validation_dataset = KaggleERNDataset(val_files, **common)
+    test_dataset = KaggleERNDataset(test_files, return_sample_id=True, **common)
     return train_dataset, validation_dataset, test_dataset
 
 
@@ -802,10 +846,10 @@ def train(config: Dict = None) -> Trainer:
         # [LOSO] 目前 motor6class（20折）和 stress（17折）支持 subject-independent 划分；
         # 不传 --split-mode（默认 random_epoch）时，其余分支行为完全不变。
         split_mode = config.get("split_mode", "random_epoch")
-        if split_mode == "subject_independent" and dataset_name not in ("motor6class", "stress"):
+        if split_mode == "subject_independent" and dataset_name not in ("motor6class", "stress", "KaggleERN"):
             raise ValueError(
                 f"--split-mode subject_independent is only supported for "
-                f"--dataset-name motor6class/stress, got {dataset_name!r}"
+                f"--dataset-name motor6class/stress/KaggleERN, got {dataset_name!r}"
             )
 
         if dataset_name == "stress" and split_mode == "subject_independent":
@@ -825,6 +869,27 @@ def train(config: Dict = None) -> Trainer:
                 downstream_path,
                 config["test_subject"],
                 config["val_subject"],
+                matrix_p_path=matrix_p_path,
+                chunk_len=config["chunk_len"],
+                num_chunks=config["num_chunks"],
+                ovlp=config["chunk_ovlp"],
+                gpt_only=not config["use_encoder"],
+            )
+
+        elif dataset_name == "KaggleERN" and split_mode == "subject_independent":
+            if not config.get("test_subject") or not config.get("val_subject"):
+                raise ValueError(
+                    "--split-mode subject_independent requires --test-subject and --val-subject"
+                )
+            # Same matrix as random split
+            matrix_p_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "tMatrix_22x56.npy"
+            )
+            train_dataset, validation_dataset, test_dataset = prepare_kaggleern_dataset_subject_independent(
+                downstream_path,
+                config["test_subject"],
+                config["val_subject"],
+                config["fold_idx"],
                 matrix_p_path=matrix_p_path,
                 chunk_len=config["chunk_len"],
                 num_chunks=config["num_chunks"],

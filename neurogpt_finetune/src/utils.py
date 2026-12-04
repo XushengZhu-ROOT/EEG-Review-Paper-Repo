@@ -221,6 +221,23 @@ def list_stress_files_by_subject(root):
     return subject_to_files
 
 
+def list_kaggleern_files_by_subject(root):
+    """Pool KaggleERN splits by subject."""
+    subject_to_files = defaultdict(list)
+    for split in ("train", "val", "test"):
+        split_dir = os.path.join(root, split)
+        if not os.path.isdir(split_dir):
+            raise FileNotFoundError(f"Missing KaggleERN split folder: {split_dir}")
+        for fname in os.listdir(split_dir):
+            if not fname.endswith(".pickle"):
+                continue
+            sid = extract_kaggleern_subject_id(fname)
+            if sid is None:
+                continue
+            subject_to_files[sid].append(os.path.abspath(os.path.join(split_dir, fname)))
+    return {sid: sorted(files) for sid, files in subject_to_files.items()}
+
+
 def list_motor_files_by_subject(root):
     """[LOSO] 扫描 root/{train,val,test}/*.pickle，按受试者分组（'Sub04' -> [abs_path, ...]），
     用于构造受试者独立（LOSO）划分。返回绝对路径，方便直接喂给 EEGDataset

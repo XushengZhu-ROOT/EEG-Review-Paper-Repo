@@ -502,7 +502,7 @@ class Trainer(object):
         # 只在 CustomStress 且 split_mode=subject_independent 时触发（此时
         # datasets/custom_stress_dataset.py 的 test_set 才是 return_sample_id=True
         # 构造的，legacy 的 random_epoch 数据没有 subject id，不受影响）。
-        if (self.params.downstream_dataset == 'CustomStress'
+        if (self.params.downstream_dataset in ('CustomStress', 'KaggleERN')
                 and getattr(self.params, 'split_mode', 'random_epoch') == 'subject_independent'
                 and self.best_model_states is not None):
             self.save_fold_results(best_metrics, has_val=True)
@@ -862,8 +862,9 @@ class Trainer(object):
             'frozen': bool(getattr(self.params, 'frozen', False)),
         }
 
-        gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
-        peak_gpu_mem_mb = (torch.cuda.max_memory_allocated(0) / (1024 ** 2)) if torch.cuda.is_available() else None
+        dev = torch.cuda.current_device() if torch.cuda.is_available() else None
+        gpu_name = torch.cuda.get_device_name(dev) if dev is not None else None
+        peak_gpu_mem_mb = (torch.cuda.max_memory_allocated(dev) / (1024 ** 2)) if dev is not None else None
 
         meta = {
             'fold': fold_idx,

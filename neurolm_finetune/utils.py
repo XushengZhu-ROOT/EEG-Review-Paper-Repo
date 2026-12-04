@@ -11,7 +11,7 @@ import os
 import pickle
 from collections import defaultdict
 from downstream_dataset import KaggleERNLoader, CustomStressLoader, SEED7Loader, MotorLoader, SleepLoader
-from downstream_dataset import _parse_subject_id
+from downstream_dataset import _parse_subject_id, _KAGGLEERN_SUBJECT_RE
 from metrics import binary_metrics_fn, multiclass_metrics_fn
 
 
@@ -58,6 +58,85 @@ def prepare_KaggleERN_dataset(root, chan_size, is_instruct=False, eeg_max_len=-1
     val_dataset = KaggleERNLoader(os.path.join(root, "val"), val_files, chan_size=chan_size, is_instruct=is_instruct, is_val=True, eeg_max_len=eeg_max_len, text_max_len=text_max_len)
     print(len(train_files), len(val_files), len(test_files))
     return train_dataset, test_dataset, val_dataset
+
+
+def _gather_kaggleern_files_by_subject(root):
+    """Pool all splits, group by subject."""
+    subdirs = [d for d in ["train", "val", "test"] if os.path.isdir(os.path.join(root, d))]
+    if not subdirs:
+        subdirs = ["."]
+
+    seen_basenames = set()
+    subj_to_paths = defaultdict(list)
+    total = 0
+    duplicates = 0
+    for d in subdirs:
+        folder = os.path.join(root, d)
+        for f in sorted(os.listdir(folder)):
+            if not f.endswith(".pickle"):
+                continue
+            total += 1
+            if f in seen_basenames:
+                duplicates += 1
+                continue
+            m = _KAGGLEERN_SUBJECT_RE.match(f)
+            if not m:
+                raise ValueError(f"Cannot parse subject from file name: {f!r}")
+            seen_basenames.add(f)
+            subj_to_paths[int(m.group(1))].append(os.path.abspath(os.path.join(folder, f)))
+
+    for subj in subj_to_paths:
+        subj_to_paths[subj] = sorted(subj_to_paths[subj], key=lambda p: os.path.basename(p))
+
+    print(f"KaggleERN LOSO - scanned {total} files across {subdirs}: kept {len(seen_basenames)}, "
+          f"duplicates skipped {duplicates}, "
+          f"subjects found: {['S%02d' % s for s in sorted(subj_to_paths.keys())]}")
+    return subj_to_paths
+
+
+def prepare_KaggleERN_dataset_loso(root, fold, chan_size, is_instruct=False, eeg_max_len=-1, text_max_len=-1,
+                                   n_folds=None):
+    """KaggleERN leave-one-subject-out split."""
+    subj_to_paths = _gather_kaggleern_files_by_subject(root)
+    subjects = sorted(subj_to_paths.keys())
+    N = len(subjects)
+    if N < 3:
+        raise ValueError(f"LOSO needs at least 3 subjects, found {N}: {subjects}")
+
+    total_folds = N if n_folds is None else min(int(n_folds), N)
+    if not (0 <= fold < total_folds):
+        raise ValueError(f"fold={fold} out of range [0, {total_folds})")
+
+    test_subject = subjects[fold]
+    val_subject = subjects[(fold + 1) % N]
+    train_subjects = [s for s in subjects if s != test_subject and s != val_subject]
+
+    train_files, val_files, test_files = [], [], []
+    for s in train_subjects:
+        train_files.extend(subj_to_paths[s])
+    val_files.extend(subj_to_paths[val_subject])
+    test_files.extend(subj_to_paths[test_subject])
+
+    print(f"KaggleERN LOSO fold {fold}/{total_folds} | N={N} | "
+          f"test=S{test_subject:02d} ({len(test_files)}), val=S{val_subject:02d} ({len(val_files)}), "
+          f"train={['S%02d' % s for s in train_subjects]} ({len(train_files)})")
+
+    train_dataset = KaggleERNLoader(None, train_files, chan_size=chan_size, is_instruct=is_instruct,
+                                    eeg_max_len=eeg_max_len, text_max_len=text_max_len)
+    test_dataset = KaggleERNLoader(None, test_files, chan_size=chan_size, is_instruct=is_instruct, is_val=True,
+                                   eeg_max_len=eeg_max_len, text_max_len=text_max_len, return_sample_id=True)
+    val_dataset = KaggleERNLoader(None, val_files, chan_size=chan_size, is_instruct=is_instruct, is_val=True,
+                                  eeg_max_len=eeg_max_len, text_max_len=text_max_len, return_sample_id=True)
+
+    meta = {
+        'test_subject': int(test_subject),
+        'val_subject': int(val_subject),
+        'train_subjects': [int(s) for s in train_subjects],
+        'n_folds': int(total_folds),
+        'num_subjects': int(N),
+        'subjects': [int(s) for s in subjects],
+    }
+    return train_dataset, test_dataset, val_dataset, meta
 
 
 def prepare_STRESS_dataset(root, chan_size, is_instruct=False, eeg_max_len=-1, text_max_len=-1):

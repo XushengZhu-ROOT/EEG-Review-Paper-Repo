@@ -132,6 +132,28 @@ class StressLoader(torch.utils.data.Dataset):
         return X, Y
 
 
+_KAGGLEERN_SUBJECT_RE = re.compile(r'^(S\d+)_')
+
+
+def list_kaggleern_files_by_subject(root):
+    """Group split pickles by subject."""
+    subject_to_files = defaultdict(list)
+    seen = set()
+    for split in ("train", "val", "test"):
+        split_dir = os.path.join(root, split)
+        if not os.path.isdir(split_dir):
+            continue
+        for fname in sorted(os.listdir(split_dir)):
+            m = _KAGGLEERN_SUBJECT_RE.match(fname)
+            if m is None or not fname.endswith(".pickle"):
+                continue
+            if fname in seen:
+                raise ValueError(f"{fname} is in more than one split under {root}")
+            seen.add(fname)
+            subject_to_files[m.group(1)].append(os.path.join(split_dir, fname))
+    return subject_to_files
+
+
 class KaggleERNLoader(torch.utils.data.Dataset):
     # [KaggleERN bestval] return_sample_id=False 时行为完全不变（现有训练/评估调用点
     # 不受影响）。True 时额外返回 sample_id（preprocess_KaggleERN_new.ipynb 存盘时

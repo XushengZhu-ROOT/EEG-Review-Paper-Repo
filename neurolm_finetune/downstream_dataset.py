@@ -141,8 +141,14 @@ class KaggleERNLoader(Dataset):
     def __len__(self):
         return len(self.files)
 
+    def _resolve_path(self, index):
+        f = self.files[index]
+        if self.root is None or os.path.isabs(f):
+            return f
+        return os.path.join(self.root, f)
+
     def __getitem__(self, index):
-        sample = pickle.load(open(os.path.join(self.root, self.files[index]), "rb"))
+        sample = pickle.load(open(self._resolve_path(index), "rb"))
         X = sample["signal"]
         Y = sample["label"]
 

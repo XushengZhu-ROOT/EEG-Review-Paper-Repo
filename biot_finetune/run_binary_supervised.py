@@ -100,7 +100,7 @@ from model import (
 from utils import (
     KaggleERNLoader, TUABLoader, CHBMITLoader, PTBLoader, focal_loss, BCE,
     StressLoader, collate_fn_stress_with_sample_id, list_stress_files_by_subject,
-    collate_fn_kaggleern_with_sample_id,
+    collate_fn_kaggleern_with_sample_id, list_kaggleern_files_by_subject,
 )
 
 
@@ -327,6 +327,9 @@ def prepare_KaggleERN_dataloader(args):
 
     root = getattr(args, "dataset_dir", None) or dataset_paths[args.dataset]
 
+    if getattr(args, "split_mode", "random_epoch") == "subject_independent":
+        return prepare_KaggleERN_loso_dataloader(args, root)
+
     train_files = os.listdir(os.path.join(root, "train"))
     np.random.shuffle(train_files)
     # train_files = train_files[:100000]
@@ -360,7 +363,58 @@ def prepare_KaggleERN_dataloader(args):
         persistent_workers=True,
     )
     print(len(train_loader), len(val_loader), len(test_loader))
-    return train_loader, test_loader, val_loader
+    return train_loader, test_loader, val_loader, None
+
+
+def prepare_KaggleERN_loso_dataloader(args, root):
+    if not args.test_subject or not args.val_subject:
+        raise ValueError(
+            "split_mode=subject_independent requires --test_subject and --val_subject"
+        )
+    if args.test_subject == args.val_subject:
+        raise ValueError("--test_subject and --val_subject must be different")
+
+    subject_to_files = list_kaggleern_files_by_subject(root)
+    subjects = sorted(subject_to_files.keys(), key=lambda s: int(s[1:]))
+    n = len(subjects)
+    if n < 3:
+        raise ValueError(f"LOSO needs at least 3 subjects under {root!r}, found {subjects}")
+    for s in (args.test_subject, args.val_subject):
+        if s not in subject_to_files:
+            raise ValueError(f"Subject {s!r} not found among {subjects}")
+    i = args.fold_idx
+    if not (0 <= i < n and subjects[i] == args.test_subject
+            and subjects[(i + 1) % n] == args.val_subject):
+        raise ValueError(
+            f"Fold {i} must use test=subjects[{i}], val=subjects[({i}+1)%{n}]; "
+            f"got test={args.test_subject}, val={args.val_subject}, subjects={subjects}"
+        )
+
+    train_subjects = [s for s in subjects if s not in (args.test_subject, args.val_subject)]
+    train_files = [f for s in train_subjects for f in subject_to_files[s]]
+    val_files = list(subject_to_files[args.val_subject])
+    test_files = list(subject_to_files[args.test_subject])
+
+    print(f"[split_mode=subject_independent] fold={args.fold_idx}  "
+          f"test={args.test_subject}  val={args.val_subject}  train={train_subjects}")
+    print("train/val/test files:", len(train_files), len(val_files), len(test_files))
+
+    def make_loader(files, is_train):
+        return torch.utils.data.DataLoader(
+            KaggleERNLoader("", files, args.sampling_rate),
+            batch_size=args.batch_size,
+            shuffle=is_train,
+            drop_last=is_train,
+            num_workers=args.num_workers,
+            persistent_workers=True,
+        )
+
+    train_loader = make_loader(train_files, True)
+    test_loader = make_loader(test_files, False)
+    val_loader = make_loader(val_files, False)
+    print(len(train_loader), len(val_loader), len(test_loader))
+    return train_loader, test_loader, val_loader, {"root": "", "files": test_files}
+
 
 def prepare_TUAB_dataloader(args):
     # set random seed
@@ -664,7 +718,7 @@ class BestEpochTracker(pl.Callback):
 
 
 def save_stress_fold_results(args, lightning_model, checkpoint_callback, stress_test_meta,
-                              best_epoch, train_time_sec, save_dir):
+                              train_time_sec, save_dir):
     """[LOSO 新增] 用被选中的最佳 epoch 权重对 test 集重新推理一次，保存
     {task}_{model}_fold{i:02d}.npz (sample_id/y_true/y_pred/y_prob/subject_id) 和
     .json (fold/test_subject/val_subject/balanced_accuracy/best_epoch/hyperparams/
@@ -683,23 +737,34 @@ def save_stress_fold_results(args, lightning_model, checkpoint_callback, stress_
         )
     state = torch.load(best_ckpt_path, map_location="cpu")
     lightning_model.load_state_dict(state["state_dict"])
+    best_epoch = int(state["epoch"]) + 1  # 1-indexed checkpoint epoch
 
     model = lightning_model.model
     device = next(model.parameters()).device
     model.eval()
 
-    is_st = args.dataset == "Stress-ST"
-    default_rate = 250 if is_st else 200
-    sid_test_loader = torch.utils.data.DataLoader(
-        StressLoader(
+    # KaggleERN LOSO reuses this
+    if args.dataset in ("KaggleERN", "KaggleERN-ST"):
+        sid_dataset = KaggleERNLoader(
+            stress_test_meta["root"], stress_test_meta["files"],
+            sampling_rate=args.sampling_rate, return_sample_id=True,
+        )
+        sid_collate_fn = collate_fn_kaggleern_with_sample_id
+    else:
+        is_st = args.dataset == "Stress-ST"
+        default_rate = 250 if is_st else 200
+        sid_dataset = StressLoader(
             stress_test_meta["root"], stress_test_meta["files"],
             sampling_rate=args.sampling_rate, default_rate=default_rate,
             return_sample_id=True,
-        ),
+        )
+        sid_collate_fn = collate_fn_stress_with_sample_id
+    sid_test_loader = torch.utils.data.DataLoader(
+        sid_dataset,
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=0,
-        collate_fn=collate_fn_stress_with_sample_id,
+        collate_fn=sid_collate_fn,
     )
 
     subj_re = re.compile(r'^S(\d+)_')
@@ -982,12 +1047,16 @@ def supervised(args):
         args.dataset in ("Stress", "Stress-ST")
         and getattr(args, "split_mode", "random_epoch") == "subject_independent"
     )
+    is_kaggleern_loso = (
+        args.dataset in ("KaggleERN", "KaggleERN-ST")
+        and getattr(args, "split_mode", "random_epoch") == "subject_independent"
+    )
 
     # get data loaders
     if args.dataset in ["TUAB", "CustomStress-16chan", "CustomStress-30chan"]:
         train_loader, test_loader, val_loader = prepare_TUAB_dataloader(args)
     elif args.dataset in ["KaggleERN", "KaggleERN-ST"]:
-        train_loader, test_loader, val_loader = prepare_KaggleERN_dataloader(args)
+        train_loader, test_loader, val_loader, stress_test_meta = prepare_KaggleERN_dataloader(args)
     elif args.dataset in ["Stress", "Stress-ST"]:
         train_loader, test_loader, val_loader, stress_test_meta = prepare_Stress_dataloader(args)
     else:
@@ -1124,7 +1193,7 @@ def supervised(args):
 
     # logger and callbacks
     version = f"{args.output_dir}/{args.exp_name}-lr{args.lr}-bs{args.batch_size}-wd{args.weight_decay}-sr{args.sampling_rate}-ts{args.token_size}-hl{args.hop_length}"
-    if is_stress_loso:
+    if is_stress_loso or is_kaggleern_loso:
         # [LOSO 新增] 17折共用同一组超参数，仅 test/val 受试者不同；不加区分会导致
         # 全部折落在同一个 ./log/{version} 目录，互相覆盖 checkpoint/日志。时间戳
         # 保证同一折被重跑（比如中断后重试）也不会覆盖上一次的产物。
@@ -1208,15 +1277,15 @@ def supervised(args):
 
     # [LOSO 新增] 用最佳 epoch 权重对 test 集重新推理，落盘
     # sample_id/y_true/y_pred/y_prob/subject_id 供事后复现所有指标
-    if is_stress_loso:
+    if is_stress_loso or is_kaggleern_loso:
         save_stress_fold_results(
             args, lightning_model, checkpoint_callback, stress_test_meta,
-            best_epoch_tracker.best_epoch, train_time_sec, save_dir=(args.fold_results_dir or log_dir),
+            train_time_sec, save_dir=(args.fold_results_dir or log_dir),
         )
 
     # [KaggleERN bestval] KaggleERN 是固定 train/val/test 单次划分（不是 LOSO），
     # 跟 Sleep 一样 val/test 都要存，用 val_bacc 最好的 epoch 重新推理两遍。
-    if is_kaggleern:
+    if is_kaggleern and not is_kaggleern_loso:
         save_kaggleern_epoch_results(
             args, lightning_model, checkpoint_callback,
             best_epoch_tracker.best_epoch, train_time_sec, save_dir=(args.fold_results_dir or log_dir),
@@ -1278,12 +1347,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--split_mode", type=str, default="random_epoch",
         choices=["random_epoch", "subject_independent"],
-        help="Stress dataset split strategy; only --dataset Stress/Stress-ST reads this."
+        help="Split strategy; read by --dataset Stress/Stress-ST/KaggleERN/KaggleERN-ST."
     )
     parser.add_argument("--test_subject", type=str, default=None,
-                        help="e.g. Sub04; required when split_mode=subject_independent")
+                        help="e.g. Sub04 (Stress) or S02 (KaggleERN); required when split_mode=subject_independent")
     parser.add_argument("--val_subject", type=str, default=None,
-                        help="e.g. Sub05; required when split_mode=subject_independent")
+                        help="e.g. Sub05 (Stress) or S06 (KaggleERN); required when split_mode=subject_independent")
     parser.add_argument("--fold_idx", type=int, default=0,
                         help="LOSO fold index (0-based), used in saved filenames/log dir")
     parser.add_argument("--model_name", type=str, default="biot",

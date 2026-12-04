@@ -23,7 +23,7 @@ from model.model import GPTConfig
 from pathlib import Path
 import tiktoken
 from utils import prepare_KaggleERN_dataset, prepare_STRESS_dataset, prepare_SEED7_dataset, prepare_motor_dataset, prepare_sleep_dataset, cosine_scheduler, get_metrics
-from utils import prepare_motor_dataset_loso, prepare_STRESS_dataset_loso
+from utils import prepare_motor_dataset_loso, prepare_STRESS_dataset_loso, prepare_KaggleERN_dataset_loso
 from downstream_dataset import SleepLoader, KaggleERNLoader
 from torch.utils.data.dataset import ConcatDataset
 
@@ -163,7 +163,13 @@ def get_instruct_datasets(args, downstream_dataset: str, eeg_max_len=-1, text_ma
         dataset_info = {'name': downstream_dataset}
         dataset_info['loso_meta'] = None
         if downstream_dataset == 'KaggleERN':
-            dataset_train, dataset_test, dataset_val = prepare_KaggleERN_dataset(Path(args.dataset_dir), chan_size=args.chan_size, is_instruct=True, 
+            if fold is not None:
+                dataset_train, dataset_test, dataset_val, loso_meta = prepare_KaggleERN_dataset_loso(
+                    Path(args.dataset_dir), fold=fold, chan_size=args.chan_size, is_instruct=True,
+                    eeg_max_len=eeg_max_len, text_max_len=text_max_len, n_folds=args.n_folds)
+                dataset_info['loso_meta'] = loso_meta
+            else:
+                dataset_train, dataset_test, dataset_val = prepare_KaggleERN_dataset(Path(args.dataset_dir), chan_size=args.chan_size, is_instruct=True,
                                                                             eeg_max_len=eeg_max_len, text_max_len=text_max_len)
             #TODO: 待修改
             dataset_info['metrics'] = ["pr_auc", "roc_auc", "accuracy", "balanced_accuracy"]

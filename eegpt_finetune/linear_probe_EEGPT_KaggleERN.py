@@ -3,6 +3,8 @@ import random
 import os
 import re
 import math
+import time
+from collections import defaultdict
 import torch
 from torch import nn
 import pytorch_lightning as pl
@@ -132,7 +134,7 @@ class KaggleEEGDataset(torch.utils.data.Dataset):
         - 'epoch_id': str
     """
     def __init__(self, root_dir: str, split: str = "train", expected_channels: int = 56,
-                 return_epoch_id: bool = False):
+                 return_epoch_id: bool = False, file_list=None):
         super().__init__()
         self.root_dir = root_dir
         self.split = split
@@ -146,11 +148,14 @@ class KaggleEEGDataset(torch.utils.data.Dataset):
         self.return_epoch_id = return_epoch_id
 
         # 过滤：只保留expected_channels通道的文件
-        all_files = [
-            os.path.join(self.split_dir, f)
-            for f in os.listdir(self.split_dir)
-            if f.endswith(".pickle")
-        ]
+        if file_list is not None:
+            all_files = list(file_list)
+        else:
+            all_files = [
+                os.path.join(self.split_dir, f)
+                for f in os.listdir(self.split_dir)
+                if f.endswith(".pickle")
+            ]
         
         self.files = []
         skipped = 0
@@ -596,6 +601,10 @@ def class_stats(folder: str, num_classes: int = 2, expected_channels: int = 56):
     """计算类别分布，用于计算类别权重（只统计expected_channels通道的文件）"""
     paths = [p for ext in ("*.pickle", "*.pkl", "*.pql")
              for p in glob.glob(os.path.join(folder, ext))]
+    return _count_classes(paths, num_classes=num_classes, expected_channels=expected_channels)
+
+
+def _count_classes(paths, num_classes: int = 2, expected_channels: int = 56):
     class_counts = [0] * num_classes
     n_tot = 0
     for p in paths:
@@ -648,6 +657,24 @@ def check_experiment_complete(batch_size, max_lr, weight_decay, freeze_encoder,
 
 
 _KAGGLEERN_SUBJECT_RE = re.compile(r'^S(\d+)_')
+
+
+def list_kaggleern_files_by_subject(root):
+    subject_to_files = defaultdict(list)
+    seen = set()
+    for split in ("train", "val", "test"):
+        split_dir = os.path.join(root, split)
+        if not os.path.isdir(split_dir):
+            raise FileNotFoundError(f"LOSO needs {split_dir} (pools train/val/test)")
+        for fname in os.listdir(split_dir):
+            m = _KAGGLEERN_SUBJECT_RE.match(fname)
+            if not fname.endswith(".pickle") or m is None:
+                continue
+            if fname in seen:
+                raise ValueError(f"{fname} appears in more than one split under {root}")
+            seen.add(fname)
+            subject_to_files[f"S{m.group(1)}"].append(os.path.join(split_dir, fname))
+    return subject_to_files
 
 
 def save_kaggleern_epoch_results(model, output_dir, hyperparams, train_time_sec):
@@ -892,6 +919,266 @@ def main():
     save_kaggleern_epoch_results(model, output_dir, config, train_time_sec)
 
 
+def save_kaggleern_fold_results(args, lightning_model, test_files, best_epoch, train_time_sec, save_dir):
+    """Save fold npz and json."""
+    device = next(lightning_model.parameters()).device
+    lightning_model.eval()
+
+    sid_test_dataset = KaggleEEGDataset(data_root, split="test", expected_channels=56,
+                                        return_epoch_id=True, file_list=test_files)
+    sid_test_loader = torch.utils.data.DataLoader(
+        sid_test_dataset, batch_size=batch_size, shuffle=False, num_workers=0,
+    )
+
+    sample_ids, y_true, y_pred, y_prob, subject_ids = [], [], [], [], []
+    with torch.no_grad():
+        for X, Y, batch_sample_ids in sid_test_loader:
+            X = X.to(device)
+            _, logits = lightning_model(X)
+            probs = torch.softmax(logits, dim=-1)
+            preds = torch.argmax(logits, dim=-1)
+            for i, sid in enumerate(batch_sample_ids):
+                m = _KAGGLEERN_SUBJECT_RE.match(sid)
+                if not m:
+                    raise ValueError(f"Cannot parse subject_id from sample_id: {sid!r}")
+                sample_ids.append(sid)
+                y_true.append(int(Y[i].item()))
+                y_pred.append(int(preds[i].cpu().item()))
+                y_prob.append(probs[i].cpu().numpy())
+                subject_ids.append(int(m.group(1)))
+
+    if len(sample_ids) == 0:
+        raise RuntimeError("save_kaggleern_fold_results: no samples collected, refusing to save an empty file.")
+
+    sample_ids_arr = np.array(sample_ids)
+    order = np.argsort(sample_ids_arr)
+    sample_ids_arr = sample_ids_arr[order]
+    y_true_arr = np.array(y_true, dtype=np.int64)[order]
+    y_pred_arr = np.array(y_pred, dtype=np.int64)[order]
+    y_prob_arr = np.array(y_prob, dtype=np.float32)[order]
+    subject_id_arr = np.array(subject_ids, dtype=np.int64)[order]
+
+    os.makedirs(save_dir, exist_ok=True)
+    npz_path = os.path.join(save_dir, f"kaggleern_eegpt_fold{args.fold_idx:02d}.npz")
+    json_path = os.path.join(save_dir, f"kaggleern_eegpt_fold{args.fold_idx:02d}.json")
+
+    for path in (npz_path, json_path):
+        if os.path.exists(path):
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            backup_path = f"{path}.bak-{ts}"
+            os.rename(path, backup_path)
+            print(f"[warn] existing fold result found, backed up to {backup_path}")
+
+    np.savez(
+        npz_path,
+        sample_id=sample_ids_arr,
+        y_true=y_true_arr,
+        y_pred=y_pred_arr,
+        y_prob=y_prob_arr,
+        subject_id=subject_id_arr,
+    )
+    if not os.path.exists(npz_path):
+        raise RuntimeError(f"save_kaggleern_fold_results: failed to write {npz_path}")
+    _reload = np.load(npz_path)
+    for key in ("sample_id", "y_true", "y_pred", "y_prob", "subject_id"):
+        if key not in _reload:
+            raise RuntimeError(f"save_kaggleern_fold_results: {npz_path} missing key {key!r} after write")
+        if len(_reload[key]) != len(sample_ids_arr):
+            raise RuntimeError(f"save_kaggleern_fold_results: {npz_path} key {key!r} length mismatch after write")
+
+    balanced_accuracy = float(balanced_accuracy_score(y_true_arr, y_pred_arr))
+
+    hyperparams = {
+        "lr": max_lr,
+        "weight_decay": weight_decay,
+        "batch_size": batch_size,
+        "epochs": max_epochs,
+        "optimizer": "AdamW",
+        "seed": 9,
+        "freeze_encoder": bool(freeze_encoder),
+        "encoder_lr_ratio": encoder_lr_ratio,
+        "channels": len(use_channels_names),
+        "num_classes": num_classes,
+    }
+
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+    peak_gpu_mem_mb = (torch.cuda.max_memory_allocated(0) / (1024 ** 2)) if torch.cuda.is_available() else None
+
+    meta = {
+        "fold": args.fold_idx,
+        "test_subject": args.test_subject,
+        "val_subject": args.val_subject,
+        "balanced_accuracy": balanced_accuracy,
+        "best_epoch": best_epoch,
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "hyperparams": hyperparams,
+        "train_time_sec": train_time_sec,
+        "peak_gpu_mem_mb": peak_gpu_mem_mb,
+        "gpu_name": gpu_name,
+    }
+
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    if not os.path.exists(json_path):
+        raise RuntimeError(f"save_kaggleern_fold_results: failed to write {json_path}")
+    with open(json_path) as f:
+        json.load(f)
+
+    print(f"Saved fold predictions to {npz_path}")
+    print(f"Saved fold metadata to {json_path}")
+    print(f"  fold={args.fold_idx} test={args.test_subject} val={args.val_subject} "
+          f"best_epoch={best_epoch} balanced_accuracy={balanced_accuracy:.5f}")
+
+
+def run_loso_fold(args):
+    """One KaggleERN LOSO fold."""
+    global steps_per_epoch
+
+    if not args.test_subject or not args.val_subject:
+        raise ValueError("split_mode=subject_independent requires --test_subject and --val_subject")
+    if args.test_subject == args.val_subject:
+        raise ValueError("--test_subject and --val_subject must be different")
+
+    seed_torch(9)
+
+    subject_to_files = list_kaggleern_files_by_subject(data_root)
+    subjects = sorted(subject_to_files.keys(), key=lambda s: int(s[1:]))
+    n_subjects = len(subjects)
+    if n_subjects < 3:
+        raise ValueError(f"LOSO needs at least 3 subjects, found {n_subjects}: {subjects}")
+    for s in (args.test_subject, args.val_subject):
+        if s not in subject_to_files:
+            raise ValueError(f"Subject {s!r} not found among {subjects}")
+    if not 0 <= args.fold_idx < n_subjects:
+        raise ValueError(f"--fold_idx must be in [0, {n_subjects}), got {args.fold_idx}")
+    expected = (subjects[args.fold_idx], subjects[(args.fold_idx + 1) % n_subjects])
+    if (args.test_subject, args.val_subject) != expected:
+        raise ValueError(
+            f"fold {args.fold_idx} must use test={expected[0]} val={expected[1]}, "
+            f"got test={args.test_subject} val={args.val_subject}"
+        )
+
+    train_subjects = [s for s in subjects if s not in (args.test_subject, args.val_subject)]
+    val_subjects = [args.val_subject]
+    test_subjects = [args.test_subject]
+
+    def gather(subj_list):
+        files = []
+        for s in subj_list:
+            files.extend(subject_to_files[s])
+        return files
+
+    train_files = gather(train_subjects)
+    val_files = gather(val_subjects)
+    test_files = gather(test_subjects)
+
+    print("=" * 70)
+    print(f"[split_mode=subject_independent] fold={args.fold_idx}  "
+          f"test={args.test_subject}  val={args.val_subject}  train={len(train_subjects)} subjects")
+    print(f"  All subjects ({n_subjects}): {subjects}")
+    print(f"  Train subjects: {train_subjects}")
+    print(f"  file counts: train={len(train_files)} val={len(val_files)} test={len(test_files)}")
+    print("=" * 70)
+
+    run_tag = f"fold{args.fold_idx:02d}_test{args.test_subject}"
+    output_dir = Path("output") / f"{TASK_NAME}_LOSO" / run_tag
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Output dir: {output_dir.absolute()}")
+
+    config = {
+        "task_name": TASK_NAME,
+        "run_name": run_tag,
+        "split_mode": "subject_independent",
+        "fold_idx": args.fold_idx,
+        "test_subject": args.test_subject,
+        "val_subject": args.val_subject,
+        "train_subjects": train_subjects,
+        "data_root": data_root,
+        "batch_size": batch_size,
+        "max_epochs": max_epochs,
+        "max_lr": max_lr,
+        "weight_decay": weight_decay,
+        "freeze_encoder": freeze_encoder,
+        "encoder_lr_ratio": encoder_lr_ratio,
+        "channels": len(use_channels_names),
+        "num_classes": num_classes,
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(output_dir / "config.json", "w") as f:
+        json.dump(config, f, indent=2)
+
+    class_counts, n_tot = _count_classes(train_files, num_classes=num_classes, expected_channels=56)
+    class_weights = torch.tensor(
+        [n_tot / (num_classes * c) if c > 0 else 1.0 for c in class_counts],
+        dtype=torch.float32,
+    )
+    print(f"[data] fold={args.fold_idx} train samples={n_tot}, class_counts={class_counts}")
+    print(f"[data] class_weights={class_weights.tolist()}")
+
+    train_dataset = KaggleEEGDataset(data_root, split="train", expected_channels=56, file_list=train_files)
+    valid_dataset = KaggleEEGDataset(data_root, split="val", expected_channels=56, file_list=val_files)
+    test_dataset = KaggleEEGDataset(data_root, split="test", expected_channels=56, file_list=test_files)
+
+    train_loader = torch.utils.data.DataLoader(
+        train_dataset, batch_size=batch_size, num_workers=num_workers, shuffle=True, pin_memory=True,
+    )
+    valid_loader = torch.utils.data.DataLoader(
+        valid_dataset, batch_size=batch_size, num_workers=num_workers, shuffle=False, pin_memory=True,
+    )
+    test_loader = torch.utils.data.DataLoader(
+        test_dataset, batch_size=batch_size, num_workers=num_workers, shuffle=False, pin_memory=True,
+    )
+
+    model = LitEEGPTCausal(
+        freeze_encoder=freeze_encoder,
+        encoder_lr_ratio=encoder_lr_ratio,
+    )
+    model.output_dir = output_dir
+
+    device = next(model.parameters()).device
+    class_weights_device = class_weights.to(device)
+    model.class_weights = class_weights_device
+    model.loss_fn = torch.nn.CrossEntropyLoss(weight=class_weights_device)
+    model.test_loader = test_loader
+
+    steps_per_epoch = math.ceil(len(train_loader))
+
+    trainer_kwargs = dict(
+        accelerator=accelerator,
+        max_epochs=max_epochs,
+        callbacks=[],
+        enable_checkpointing=False,
+        logger=False,
+        enable_progress_bar=True,
+    )
+    if devices is not None:
+        trainer_kwargs["devices"] = devices
+
+    trainer = pl.Trainer(**trainer_kwargs)
+
+    print(f"\nStart training: {run_tag}")
+    print(f"Mode: {'linear probe' if freeze_encoder else 'full finetune'}")
+    print(f"Epochs: {max_epochs}, Batch size: {batch_size}, LR: {max_lr}, WD: {weight_decay}\n")
+
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    train_start_time = time.time()
+    trainer.fit(model, train_loader, valid_loader)
+    train_time_sec = time.time() - train_start_time
+
+    if model.best_state is None:
+        raise RuntimeError("KaggleERN LOSO: no valid_balanced_accuracy was recorded, best_state is None.")
+    model.load_state_dict(model.best_state)
+    best_epoch = model.best_epoch + 1
+    print(f"\nTraining done, best epoch={best_epoch} (1-indexed, "
+          f"valid_balanced_accuracy={model.best_val_bacc:.5f})")
+
+    fold_results_dir = args.fold_results_dir or "./fold_results_eegpt_kaggleern"
+    save_kaggleern_fold_results(
+        args, model, test_files, best_epoch, train_time_sec, save_dir=fold_results_dir,
+    )
+
+
 def _parse_single_run_args():
     """[新增] 只在传了 --single_run 时生效，跑固定的一组超参数（best-val / smoke 用），
     不传任何参数时完全不影响原来 BS_LIST/LR_LIST/WD_LIST 网格搜索的行为。"""
@@ -905,12 +1192,20 @@ def _parse_single_run_args():
     parser.add_argument("--weight_decay", type=float, default=None)
     parser.add_argument("--max_epochs", type=int, default=None)
     parser.add_argument("--save_ckpt", action="store_true")
+    parser.add_argument("--split_mode", type=str, default="random_epoch",
+                        choices=["random_epoch", "subject_independent"],
+                        help="subject_independent = one LOSO fold; needs --test_subject/--val_subject/--fold_idx.")
+    parser.add_argument("--test_subject", type=str, default=None, help="e.g. S02")
+    parser.add_argument("--val_subject", type=str, default=None, help="e.g. S06")
+    parser.add_argument("--fold_idx", type=int, default=0, help="0-based LOSO fold index")
+    parser.add_argument("--fold_results_dir", type=str, default=None,
+                        help="fold npz/json dir; default ./fold_results_eegpt_kaggleern")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     _cli = _parse_single_run_args()
-    if _cli.single_run:
+    if _cli.single_run or _cli.split_mode == "subject_independent":
         if _cli.data_root is not None:
             data_root = _cli.data_root
         if _cli.task_name is not None:
@@ -925,7 +1220,10 @@ if __name__ == "__main__":
             max_epochs = _cli.max_epochs
         if _cli.save_ckpt:
             save_ckpt = True
-        main()
+        if _cli.split_mode == "subject_independent":
+            run_loso_fold(_cli)
+        else:
+            main()
         raise SystemExit(0)
 
     # 网格搜索：遍历所有 (batch_size, lr, weight_decay) 组合

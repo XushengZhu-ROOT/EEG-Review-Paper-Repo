@@ -288,9 +288,9 @@ def get_models(args):
 
 
 def get_dataset(args):
-    if getattr(args, 'split_mode', 'random_epoch') == 'subject_independent' and args.dataset not in ('Motor', 'Stress'):
+    if getattr(args, 'split_mode', 'random_epoch') == 'subject_independent' and args.dataset not in ('Motor', 'Stress', 'KaggleERN'):
         raise ValueError(
-            f"--split_mode subject_independent is only supported for --dataset Motor/Stress, got {args.dataset!r}"
+            f"--split_mode subject_independent is only supported for --dataset Motor/Stress/KaggleERN, got {args.dataset!r}"
         )
     if args.dataset == 'KaggleERN':
         ch_names = ['FP1', 'FP2', 'AF7', 'AF3', 'AF4', 'AF8', 'F7', 'F5', 'F3', 'F1', 'FZ', 'F2', 'F4', 'F6', 'F8', 'FT7', 'FC5', 'FC3', 'FC1', 'FCZ', 'FC2', 'FC4', 'FC6', 'FT8', \
@@ -303,8 +303,15 @@ def get_dataset(args):
         # 这里不改模型实际吃的通道数，只是让 loader 在遇到 56 通道原始数据（比如新的
         # smoke 数据）时自动按名字丢掉 PO8 对齐；真实的 55 通道数据不受影响。
         select_channel_idx = utils.kaggleern_select_channel_idx(ch_names)
-        train_dataset, test_dataset, val_dataset = utils.prepare_KaggleERN_dataset(
-            args.dataset_path, select_channel_idx=select_channel_idx)
+        if getattr(args, 'split_mode', 'random_epoch') == 'subject_independent':
+            if not args.test_subject or not args.val_subject:
+                raise ValueError("--split_mode subject_independent requires --test_subject and --val_subject")
+            train_dataset, test_dataset, val_dataset = utils.prepare_KaggleERN_dataset_subject_independent(
+                args.dataset_path, args.test_subject, args.val_subject,
+                select_channel_idx=select_channel_idx, fold_idx=args.fold_idx)
+        else:
+            train_dataset, test_dataset, val_dataset = utils.prepare_KaggleERN_dataset(
+                args.dataset_path, select_channel_idx=select_channel_idx)
         args.nb_classes = 1
         metrics = ["pr_auc", "roc_auc", "accuracy", "balanced_accuracy"]
 
@@ -392,15 +399,23 @@ def save_loso_fold_results(args, model_without_ddp, device, dataset_test, ch_nam
     # return_sample_id=True 的 Loader，与训练/评估时用的是同一批底层 pickle 文件。
     # Motor 是 6 分类（MotorLoader，softmax+argmax），Stress 是二分类（StressLoader，
     # 模型输出单个 logit，sigmoid+0.5 阈值），两者的推理分支不同，其余保存/校验逻辑共用。
-    is_binary = args.dataset == 'Stress'
-    loader_cls = utils.StressLoader if is_binary else utils.MotorLoader
-    sid_dataset = loader_cls(
-        dataset_test.root, dataset_test.files,
-        sampling_rate=dataset_test.sampling_rate,
-        data_key=dataset_test.data_key, label_key=dataset_test.label_key,
-        expected_channels=dataset_test.expected_channels,
-        return_sample_id=True,
-    )
+    is_binary = args.dataset in ('Stress', 'KaggleERN')
+    if args.dataset == 'KaggleERN':
+        sid_dataset = utils.KaggleERNLoader(
+            dataset_test.root, dataset_test.files,
+            sampling_rate=dataset_test.sampling_rate,
+            data_key=dataset_test.data_key, label_key=dataset_test.label_key,
+            return_sample_id=True, select_channel_idx=dataset_test.select_channel_idx,
+        )
+    else:
+        loader_cls = utils.StressLoader if is_binary else utils.MotorLoader
+        sid_dataset = loader_cls(
+            dataset_test.root, dataset_test.files,
+            sampling_rate=dataset_test.sampling_rate,
+            data_key=dataset_test.data_key, label_key=dataset_test.label_key,
+            expected_channels=dataset_test.expected_channels,
+            return_sample_id=True,
+        )
     sid_loader = torch.utils.data.DataLoader(
         sid_dataset, batch_size=args.batch_size, shuffle=False,
         num_workers=0, collate_fn=utils.skip_failed_collate,
@@ -1487,7 +1502,7 @@ def main(args, ds_init):
                 args, model_without_ddp, device, dataset_val, dataset_test, ch_names,
                 best_epoch_loso, total_time, n_parameters,
             )
-        elif args.dataset == 'KaggleERN':
+        elif args.dataset == 'KaggleERN' and not loso_mode:
             save_kaggleern_epoch_results(
                 args, model_without_ddp, device, dataset_val, dataset_test, ch_names,
                 best_epoch_loso, total_time, n_parameters,

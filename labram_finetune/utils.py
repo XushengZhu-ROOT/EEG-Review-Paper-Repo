@@ -1421,6 +1421,91 @@ def prepare_Stress_dataset_subject_independent(root, test_subject, val_subject, 
     return train_dataset, test_dataset, val_dataset
 
 
+_KAGGLEERN_SUBJECT_RE = re.compile(r'^(S\d+)_')
+
+
+def extract_kaggleern_subject_id(name):
+    """'S02_Sess01_FB002.pickle' -> 'S02'."""
+    m = _KAGGLEERN_SUBJECT_RE.match(os.path.basename(name))
+    return m.group(1) if m else None
+
+
+def list_kaggleern_files_by_subject(root):
+    subject_to_files = defaultdict(list)
+    for split in ("train", "val", "test"):
+        split_dir = os.path.join(root, split)
+        if not os.path.isdir(split_dir):
+            continue
+        for fname in sorted(os.listdir(split_dir)):
+            if not fname.endswith(".pickle"):
+                continue
+            sid = extract_kaggleern_subject_id(fname)
+            if sid is None:
+                continue
+            subject_to_files[sid].append(os.path.join(split_dir, fname))
+    return subject_to_files
+
+
+def prepare_KaggleERN_dataset_subject_independent(root, test_subject, val_subject, data_key='signal',
+                                                  label_key='label', select_channel_idx=None, fold_idx=None):
+    subject_to_files = list_kaggleern_files_by_subject(root)
+    subjects = sorted(subject_to_files.keys(), key=lambda s: int(s[1:]))
+    if len(subjects) < 3:
+        raise ValueError(f"Need at least 3 subjects for subject-independent split, got {len(subjects)}: {subjects}")
+    for s in (test_subject, val_subject):
+        if s not in subject_to_files:
+            raise ValueError(f"Subject {s!r} not found among {subjects}")
+    if test_subject == val_subject:
+        raise ValueError("test_subject and val_subject must be different")
+    if fold_idx is not None:
+        n = len(subjects)
+        if not 0 <= fold_idx < n:
+            raise ValueError(f"--fold_idx must be in [0, {n}), got {fold_idx}")
+        expected = (subjects[fold_idx], subjects[(fold_idx + 1) % n])
+        if (test_subject, val_subject) != expected:
+            raise ValueError(
+                f"Fold {fold_idx} must use test={expected[0]} val={expected[1]}, "
+                f"got test={test_subject} val={val_subject} (subjects {subjects})")
+    names = [os.path.basename(f) for files in subject_to_files.values() for f in files]
+    if len(set(names)) != len(names):
+        raise ValueError(f"Duplicate KaggleERN file names across train/val/test under {root}")
+
+    train_subjects = [s for s in subjects if s not in (test_subject, val_subject)]
+    val_subjects = [val_subject]
+    test_subjects = [test_subject]
+
+    def gather(subj_list):
+        files = []
+        for s in subj_list:
+            files.extend(subject_to_files[s])
+        return files
+
+    train_files = gather(train_subjects)
+    val_files = gather(val_subjects)
+    test_files = gather(test_subjects)
+
+    seed = 12345
+    np.random.seed(seed)
+    np.random.shuffle(train_files)
+
+    print("=" * 70)
+    print(f"[split_mode=subject_independent] test={test_subject} val={val_subject} "
+          f"train={len(train_subjects)} subjects")
+    print(f"  All subjects ({len(subjects)}): {subjects}")
+    print(f"  Train subjects: {train_subjects}")
+    print(f"  file counts: train={len(train_files)} val={len(val_files)} test={len(test_files)}")
+    print("=" * 70)
+
+    train_dataset = KaggleERNLoader("", train_files, data_key=data_key, label_key=label_key,
+                                    select_channel_idx=select_channel_idx)
+    test_dataset = KaggleERNLoader("", test_files, data_key=data_key, label_key=label_key,
+                                   select_channel_idx=select_channel_idx)
+    val_dataset = KaggleERNLoader("", val_files, data_key=data_key, label_key=label_key,
+                                  select_channel_idx=select_channel_idx)
+    print(f"Dataset sizes - Train: {len(train_dataset)}, Val: {len(val_dataset)}, Test: {len(test_dataset)}")
+    return train_dataset, test_dataset, val_dataset
+
+
 def _collect_pickle_files(root_dir):
     """
     递归收集目录下所有.pkl和.pickle文件
