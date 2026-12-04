@@ -5,7 +5,7 @@ n_gpu=2
 gpu_id=2,3
 
 # ---- paths ----
-dataset_dir=/work/HHRI-AI/UCSD_EEG/eeg_data/EEG_data/EEGPT_Data/KaggleERN/s42_n55-neurolm
+dataset_dir=/work/HHRI-AI/UCSD_EEG/eeg_data/EEG_data/EEGPT_Data/KaggleERN/s42_n56-neurolm-fixslice
 test_data_dir=/work/HHRI-AI/YW/Yirong/NeuroLM/data/text
 NeuroLM_path=checkpoints/NeuroLM-B.pt
 
@@ -17,7 +17,7 @@ task_name=kaggleern
 N_FOLDS=16
 
 # ---- hyperparameters ----
-chan_size=55
+chan_size=56
 epochs=5
 lr=5e-5
 wd=0.01

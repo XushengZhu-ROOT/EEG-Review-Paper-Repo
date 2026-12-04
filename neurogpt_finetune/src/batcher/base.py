@@ -110,6 +110,8 @@ class EEGDataset(Dataset):
             if num_chunks * length > total_len - 1:
                 start_point = 0
                 actual_num_chunks = total_len // length
+                if 0 < ovlp < length and total_len >= length:
+                    actual_num_chunks = min(num_chunks, 1 + (total_len - length) // (length - ovlp))
             else:
                 start_point = np.random.randint(0, total_len - num_chunks * length)
         

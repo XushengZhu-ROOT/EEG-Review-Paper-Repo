@@ -10,6 +10,15 @@ data_root=/work/HHRI-AI/UCSD_EEG/eeg_data/EEG_data/EEGPT_Data/KaggleERN/s42_n56-
 fold_results_dir=./fold_results_eegpt_kaggleern
 expected_subjects=16
 
+# fill from select_kaggleern_hpo.py
+lr=
+wd=
+bs=
+if [ -z "${lr}" ] || [ -z "${wd}" ] || [ -z "${bs}" ]; then
+    echo "ERROR: lr, wd and bs are empty. Run scripts/run_kaggleern_hpo_fixslice.sh and paste the three lines it prints."
+    exit 1
+fi
+
 for split in train val test; do
     if [ ! -d "${data_root}/${split}" ]; then
         echo "ERROR: ${data_root}/${split} not found under $(pwd)."
@@ -64,9 +73,9 @@ for (( i=0; i<N; i++ )); do
         --fold_results_dir ${fold_results_dir} \
         --data_root ${data_root} \
         --task_name EEGPT_KaggleERN \
-        --batch_size 64 \
-        --max_lr 4e-4 \
-        --weight_decay 1e-2 \
+        --batch_size ${bs} \
+        --max_lr ${lr} \
+        --weight_decay ${wd} \
         --max_epochs 50
 done
 

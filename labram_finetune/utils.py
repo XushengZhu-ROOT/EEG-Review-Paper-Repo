@@ -910,17 +910,7 @@ class StressLoader(torch.utils.data.Dataset):
         return torch.FloatTensor(X), Y
 
 
-# [KaggleERN channel fix] 完整的 56 通道原始蒙太奇顺序，跟
-# eegpt_finetune/linear_probe_EEGPT_KaggleERN.py 的 use_channels_names 一致
-# （也是 preprocessing/preprocess_KaggleERN_new.ipynb 里 df_to_raw_full() 存盘时
-# 的 CSV 列顺序）。labram/neurolm 现有的 55 通道 ch_names 列表比这份少一个 'PO8'——
-# 核对过 labram 自己的 standard_1020 字典，PO8 明明在里面（Seed 任务的 ch_names
-# 也在用它），说明当初漏抄了这一个，不是故意排除。但线上已经跑过并且产出过真实
-# 结果的 s42_n55-labram/s42_n55-neurolm 数据本身就是 55 通道（历史 HPO 跑得通就是
-# 证据——56 通道喂给只有 55 个位置编码的模型会在 pos_embed 那里直接 shape 对不上），
-# 所以这里不改动模型实际吃的通道数，只是让 loader 在拿到 56 通道的原始数据（新
-# smoke 数据就是这样)时，自动按名字丢掉 PO8 对齐到 55；已经是 55 通道的真实数据
-# 完全不受影响。
+# KaggleERN CSV channel order
 KAGGLEERN_FULL_56_CH_NAMES = [
     'FP1', 'FP2', 'AF7', 'AF3', 'AF4', 'AF8', 'F7', 'F5', 'F3', 'F1', 'FZ', 'F2', 'F4', 'F6', 'F8',
     'FT7', 'FC5', 'FC3', 'FC1', 'FCZ', 'FC2', 'FC4', 'FC6', 'FT8', 'T7', 'C5', 'C3', 'C1', 'CZ', 'C2',

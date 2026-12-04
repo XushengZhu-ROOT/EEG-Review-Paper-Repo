@@ -293,15 +293,7 @@ def get_dataset(args):
             f"--split_mode subject_independent is only supported for --dataset Motor/Stress/KaggleERN, got {args.dataset!r}"
         )
     if args.dataset == 'KaggleERN':
-        ch_names = ['FP1', 'FP2', 'AF7', 'AF3', 'AF4', 'AF8', 'F7', 'F5', 'F3', 'F1', 'FZ', 'F2', 'F4', 'F6', 'F8', 'FT7', 'FC5', 'FC3', 'FC1', 'FCZ', 'FC2', 'FC4', 'FC6', 'FT8', \
-            'T7', 'C5', 'C3', 'C1', 'CZ', 'C2', 'C4', 'C6', 'T8', 'TP7', 'CP5', 'CP3', 'CP1', 'CPZ', 'CP2', 'CP4', 'CP6', 'TP8', 'P7', 'P5', 'P3', 'P1', 'PZ', 'P2', 'P4', 'P6', 'P8', \
-            'PO7', 'POZ', 'O1', 'O2']
-        ch_names = [name.split(' ')[-1].split('-')[0] for name in ch_names]
-        # [KaggleERN 通道修复] 这份 55 通道列表比完整的 56 通道原始蒙太奇少一个 'PO8'
-        # （核对过是漏抄，不是刻意排除——PO8 在 labram 自己的 standard_1020 字典里，
-        # Seed 任务的 ch_names 也在用它）。线上已经用这 55 通道跑出过真实 HPO 结果，
-        # 这里不改模型实际吃的通道数，只是让 loader 在遇到 56 通道原始数据（比如新的
-        # smoke 数据）时自动按名字丢掉 PO8 对齐；真实的 55 通道数据不受影响。
+        ch_names = list(utils.KAGGLEERN_FULL_56_CH_NAMES)
         select_channel_idx = utils.kaggleern_select_channel_idx(ch_names)
         if getattr(args, 'split_mode', 'random_epoch') == 'subject_independent':
             if not args.test_subject or not args.val_subject:
@@ -1102,6 +1094,12 @@ def main(args, ds_init):
     print("Patch size = %s" % str(patch_size))
     args.window_size = (1, args.input_size // patch_size)
     args.patch_size = patch_size
+
+    # build lazy head before optimizer
+    head = getattr(model, 'head', None)
+    if hasattr(head, '_build_first_layer') and dataset_train is not None and len(dataset_train) > 0:
+        x0 = dataset_train[0][0]
+        head._build_first_layer(x0.shape[0] * (x0.shape[-1] // patch_size) * head.embed_dim)
 
     if args.finetune:
         if args.finetune.startswith('https'):

@@ -4,10 +4,10 @@ set -e
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 dataset=KaggleERN
-dataset_path=/work/HHRI-AI/UCSD_EEG/eeg_data/EEG_data/EEGPT_Data/KaggleERN/s42_n55-labram
+dataset_path=/work/HHRI-AI/UCSD_EEG/eeg_data/EEG_data/EEGPT_Data/KaggleERN/s42_n56-labram-fixslice
 finetune_ckpt=/work/HHRI-AI/YW/Yirong/LaBramFinetune/checkpoints/labram-base.pth
 gpu_id=0
-chan_size=55
+chan_size=56
 epochs=50
 seed=0
 pos_weight=0.413

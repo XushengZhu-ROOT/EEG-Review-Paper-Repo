@@ -1205,11 +1205,11 @@ def _parse_single_run_args():
 
 if __name__ == "__main__":
     _cli = _parse_single_run_args()
+    if _cli.data_root is not None:
+        data_root = _cli.data_root
+    if _cli.task_name is not None:
+        TASK_NAME = _cli.task_name
     if _cli.single_run or _cli.split_mode == "subject_independent":
-        if _cli.data_root is not None:
-            data_root = _cli.data_root
-        if _cli.task_name is not None:
-            TASK_NAME = _cli.task_name
         if _cli.batch_size is not None:
             batch_size = _cli.batch_size
         if _cli.max_lr is not None:

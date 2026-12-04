@@ -15,9 +15,14 @@ window_size=2
 chunk_len=$((window_size * sample_rate))
 chunk_ovlp=250
 
-lr=6e-5
-wd=0.01  # pending check: 0 or 0.01
-bs=16
+# fill from select_kaggleern_hpo.py
+lr=
+wd=
+bs=
+if [ -z "${lr}" ] || [ -z "${wd}" ] || [ -z "${bs}" ]; then
+    echo "ERROR: lr, wd and bs are empty. Run scripts/review-finetune-KaggleERN-HPO-fixslice.sh and paste the three lines it prints."
+    exit 1
+fi
 seed=0
 
 MAX_STEPS=10000

@@ -509,9 +509,11 @@ class BinaryClassifierHead_CbramodStyle_3Ly_BCE(nn.Module):
         x_flat = x.view(batch_size, -1)
         actual_input_dim = x_flat.shape[1]
         
-        # 根据实际输入维度动态创建第一层
-        self._build_first_layer(actual_input_dim)
-        
+        if self.fc_layer1 is None:
+            self._build_first_layer(actual_input_dim)
+        elif self.fc_layer1.in_features != actual_input_dim:
+            raise ValueError(f"Head built for {self.fc_layer1.in_features} inputs, got {actual_input_dim}")
+
         # Layer 1: 动态输入维度 -> window_size * embed_dim
         x = self.fc_layer1(x_flat)
         x = self.activation(x)
